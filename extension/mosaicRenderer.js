@@ -3,6 +3,7 @@
 // Renders the mosaic model onto its surfaces: real windows, or the overview's clones
 
 import { lerp } from 'resource:///org/gnome/shell/misc/util.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import * as Logger from './logger.js';
 import { MosaicModel } from './mosaicModel.js';
@@ -12,15 +13,16 @@ import * as WindowState from './windowState.js';
 import { IS_MINIATURE } from './windowState.js';
 
 export class MosaicRenderer {
-    constructor() {
-        // The shell builds a fresh WorkspaceLayout per overview session, so these only
-        // hold while it is open; clearOverviewLayouts drops them on hide.
+    constructor(animations) {
+        this._animations = animations;
+        // The shell creates a new WorkspaceLayout for each overview session, so these last only
+        // while it is open; clearOverviewLayouts drops them on hide.
         this._overviewLayouts = new Map();
         this._slotBlends = [];
     }
 
-    // Same key shape as MosaicModel: workspace index plus monitor, not the GObject
-    // itself, since GJS can hand back a different wrapper for the same workspace.
+    // Key shape matches MosaicModel: workspace index plus monitor, not the GObject itself, because
+    // GJS may return another wrapper for the same workspace.
     _key(workspace, monitor) {
         return `${workspace.index()}:${monitor}`;
     }
@@ -40,10 +42,10 @@ export class MosaicRenderer {
         this._overviewLayouts.clear();
     }
 
-    // Leaving the overview freezes its slots before 'hiding', and the shell never lets a window
-    // drop below its slot on the way out, so a window miniaturized in 'hiding' rides out at full
-    // size and snaps small on 'hidden'. Sliding each slot to the published one as the state
-    // runs 1 -> 0 starts from the frozen geometry and lands where the desktop is.
+    // Exiting the overview freezes its slots ahead of 'hiding', and the shell never lets a window
+    // fall below its slot while leaving, so a window miniaturized in 'hiding' rides out full-size
+    // and snaps small on 'hidden'. Sliding each slot to the published one as the state runs 1 -> 0
+    // starts from the frozen geometry and lands on the desktop.
     blendFrozenOverviewSlots() {
         for (const layouts of this._overviewLayouts.values()) {
             for (const layout of layouts) {
@@ -51,17 +53,23 @@ export class MosaicRenderer {
 
                 const from = layout._windowSlots.map(slot => [...slot]);
                 layout._layout = layout._createBestLayout(layout._workarea);
-                const to = new Map(layout._getWindowSlots(layout._windowSlotsBox).map(slot => [slot[4], slot]));
 
+                const frozen = new Map(from.map(slot => [slot[4], slot]));
+                const to = new Map(layout._getWindowSlots(layout._windowSlotsBox).map(slot => [slot[4], slot]));
                 const adjustment = layout._stateAdjustment;
                 const blend = () => {
                     const t = adjustment.value;
-                    layout._windowSlots = from.map(([x, y, w, h, child]) => {
+                    // A preview added mid-exit only exists in the shell's rebuilds; clamping to
+                    // the freeze-time list would leave it unallocated and painting full-size. The
+                    // exit never re-aims a sibling at a layout published after the freeze, since
+                    // a late target would cross the whole push in its last frames.
+                    layout._windowSlots = layout._windowSlots.map(([x, y, w, h, child]) => {
+                        const start = frozen.get(child);
                         const target = to.get(child);
-                        if (!target) return [x, y, w, h, child];
+                        if (!start || !target) return [x, y, w, h, child];
                         return [
-                            lerp(target[0], x, t), lerp(target[1], y, t),
-                            lerp(target[2], w, t), lerp(target[3], h, t), child,
+                            lerp(target[0], start[0], t), lerp(target[1], start[1], t),
+                            lerp(target[2], start[2], t), lerp(target[3], start[3], t), child,
                         ];
                     });
                 };
@@ -79,9 +87,9 @@ export class MosaicRenderer {
         this._slotBlends = [];
     }
 
-    // _needsLayout is the flag vfunc_allocate actually gates on before rebuilding slots;
-    // it is what the shell's own addWindow/removeWindow set. layout_changed only schedules
-    // the allocation, so without the flag the pass reuses the slots it already had.
+    // _needsLayout is the flag vfunc_allocate actually checks before slots are rebuilt; the shell's
+    // own addWindow/removeWindow set it. layout_changed merely schedules allocation, so without the
+    // flag the pass keeps using the slots already present.
     publishToOverview(workspace, monitor) {
         const layouts = this._overviewLayouts.get(this._key(workspace, monitor));
         if (!layouts || layouts.size === 0) return;
@@ -93,23 +101,43 @@ export class MosaicRenderer {
         }
     }
 
-    // Applies what the layout already decided instead of recomputing it, so the desktop
-    // lands on exactly the geometry the overview was showing.
+    // Applies the layout's existing decision rather than recomputing it, so the desktop lands on
+    // exactly the geometry the overview showed.
     flushToWindows(workspace, monitor) {
         const group = MosaicModel.store.groupFor(workspace.index(), monitor);
         if (!group || group.size === 0) return;
 
+        const members = group.members().filter(member => isWindowAlive(member.window));
+        const hasEntrance = members.some(member => WindowState.get(member.window, 'pendingFirstPlacement'));
+
         let applied = 0;
-        for (const member of group.members()) {
-            if (!isWindowAlive(member.window)) continue;
-            // createMiniature drives the miniature through the actor's scale, so moving the
-            // frame here would compound on top of it.
+        let deferred = 0;
+        for (const member of members) {
+            // createMiniature drives the miniature through the actor's scale, so moving the frame
+            // here would compound atop it.
             if (WindowState.get(member.window, IS_MINIATURE)) continue;
             const r = member.region;
-            MosaicConstraints.commitRegion(member.window, r);
+            // An entrance claimed while the overview was up converges here: the closing flush
+            // lands the frame; the one after the cut settles it or leaves it to the queued pass.
+            if (WindowState.get(member.window, 'pendingFirstPlacement')) {
+                this._animations.finishOverviewArrival(member.window, r);
+            } else if (hasEntrance && !Main.overview.visible && !this._frameMatches(member.window, r)) {
+                // The pass queued behind this flush owns the push; committing the sibling here
+                // would land it first and leave the entrance with nothing to animate.
+                deferred++;
+                continue;
+            } else {
+                MosaicConstraints.commitRegion(member.window, r);
+            }
             applied++;
         }
-        Logger.log(`[FLUSH] Applied ${applied} region(s) to WS-${workspace.index()} monitor ${monitor}`);
+        Logger.log(`[FLUSH] Applied ${applied} region(s), ${deferred} deferred to reflow, to WS-${workspace.index()} monitor ${monitor}`);
+    }
+
+    _frameMatches(window, rect) {
+        const frame = window.get_frame_rect();
+        return frame.x === rect.x && frame.y === rect.y &&
+            frame.width === rect.width && frame.height === rect.height;
     }
 
     destroy() {

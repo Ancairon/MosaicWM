@@ -9,7 +9,7 @@ import { monotonicNow } from './timing.js';
 
 import GObject from 'gi://GObject';
 
-// Which axis each direction travels on, and which way "closer" runs on it.
+// Axis per direction, and which way "closer" goes on it.
 const DIRECTION_RULES = Object.freeze({
     left: { axis: 'x', sign: -1 },
     right: { axis: 'x', sign: 1 },
@@ -21,13 +21,13 @@ function centerOf(frame) {
     return { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
 }
 
-// A horizontal move only counts windows sharing rows, a vertical one columns.
+// Horizontal moves consider only row-sharing windows; vertical ones, column-sharing.
 function overlapsOnCrossAxis(a, b, axis) {
     if (axis === 'x') return !(a.y + a.height <= b.y || b.y + b.height <= a.y);
     return !(a.x + a.width <= b.x || b.x + b.width <= a.x);
 }
 
-// Positive means the candidate really sits that way from the origin.
+// Positive means the candidate is truly that way from the origin.
 function signedDistance(origin, center, rule) {
     return (center[rule.axis] - origin[rule.axis]) * rule.sign;
 }

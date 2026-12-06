@@ -14,6 +14,7 @@ import * as constants from './constants.js';
 import { TileZone } from './constants.js';
 import * as WindowState from './windowState.js';
 import { IS_MINIATURE } from './windowState.js';
+import { moveWindowToWorkspace, consumeExpectedMove } from './workspaceMove.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { isWindowAlive } from './liveness.js';
@@ -34,6 +35,7 @@ export const WindowHandler = GObject.registerClass({
         this._overflowInProgress = false;
         this._windowSignals = new WeakMap(); // WeakMap so signal IDs are released when the window is GC'd
         this._readinessWaiters = new Set();
+        this._focusVerdictWatches = new Map(); // window -> { ids, timeoutId, waiter }
 
         this._shiftLaunches = new Map(); // startup sequence id -> launched .desktop path
         this._windowTracker = Shell.WindowTracker.get_default();
@@ -52,6 +54,11 @@ export const WindowHandler = GObject.registerClass({
             for (const id of waiter.ids) waiter.window.disconnect(id);
         }
         this._readinessWaiters.clear();
+        for (const [window, watch] of this._focusVerdictWatches) {
+            for (const id of watch.ids) window.disconnect(id);
+            watch.waiter?.(false);
+        }
+        this._focusVerdictWatches.clear();
     }
 
     // Some windows aren't identifiable at map time (wm_class can arrive seconds
@@ -83,9 +90,16 @@ export const WindowHandler = GObject.registerClass({
     shouldSkipSlideIn(window) {
         return WindowState.get(window, 'movedByOverflow') || this._ext._overflowInProgress
             || !this._ext.isMosaicEnabledForWorkspace(window.get_workspace())
-            || this.windowingManager.isMaximizedOrFullscreen(window)
+            || (this.windowingManager.isMaximizedOrFullscreen(window) && !this._canSettleMaximized(window))
             || this.windowingManager.isExcludedByPolicy(window)
             || !this._hasSiblings(window);
+    }
+
+    // A client restoring its own maximized state paints at monitor size before the
+    // tile pass runs, so that paint has to be hidden first. The in-place settle
+    // unmaximizes it; if it ends up isolated, the isolation path reveals it.
+    _canSettleMaximized(window) {
+        return window.is_maximized() && !window.is_fullscreen();
     }
 
     // Floating windows never enter the tile pass that would clear opacity=0;
@@ -93,12 +107,26 @@ export const WindowHandler = GObject.registerClass({
     revealPendingEntrance(window) {
         if (!WindowState.get(window, 'pendingFirstPlacement')) return;
         WindowState.remove(window, 'pendingFirstPlacement');
+        WindowState.remove(window, 'entranceIntroduced');
         this.animationsManager.cancelPendingEntrance(window);
         const actor = isWindowAlive(window) ? window.get_compositor_private() : null;
         if (actor && !actor.is_destroyed()) {
             actor.remove_transition('opacity');
             actor.opacity = 255;
         }
+    }
+
+    // The overflow move parks a sacred arrival where no tile pass will touch it,
+    // stranding its entrance claim. Replay it as a fade unless the destination
+    // tile is already easing it: a maximized window has nowhere to slide from.
+    _replayStrandedEntrance(window) {
+        if (!WindowState.get(window, 'pendingFirstPlacement')) return;
+        if (this.animationsManager.hasActiveOrPendingEntrance(window)) return;
+
+        this.animationsManager.animateWindow(window, window.get_frame_rect(), {
+            firstPlacement: true,
+            slideInOffset: null,
+        });
     }
 
     // Lock a workspace to prevent recursive or conflicting tiling triggers.
@@ -186,6 +214,7 @@ export const WindowHandler = GObject.registerClass({
         // Detect Fullscreen changes, same backup pattern as maximize above.
         ids.push(window.connect('notify::fullscreen', (win) => {
             if (this.windowingManager.isMaximizedOrFullscreen(win)) {
+                this.animationsManager.releaseSizeClaim(win);
                 // Sacred isolation disabled: window stays on its current workspace.
             } else if (WindowState.get(win, 'openedMaximized')) {
                 Logger.log(`Window ${win.get_id()} born fullscreen - skipping sacred exit, treating as normal`);
@@ -292,7 +321,7 @@ export const WindowHandler = GObject.registerClass({
             return true;
         if (WindowState.get(win, WindowState.MINIATURE_ANIM_KIND) !== undefined)
             return true;
-        return [WindowState.PENDING_MINIATURE, 'isEnteringSacred', 'unmaximizing', 'isRestoringSacred'].some(flag => WindowState.get(win, flag));
+        return [WindowState.PENDING_MINIATURE, 'isEnteringSacred', 'unmaximizing', 'sacredRestore'].some(flag => WindowState.get(win, flag));
     }
 
     _outsideMosaicSlot(win) {
@@ -357,6 +386,7 @@ export const WindowHandler = GObject.registerClass({
 
     _captureAndTile(win, label) {
         if (!isWindowAlive(win)) return;
+        WindowState.remove(win, 'awaitingRestoredSize');
 
         const ws = win.get_workspace();
         const mon = win.get_monitor();
@@ -377,25 +407,6 @@ export const WindowHandler = GObject.registerClass({
         }
 
         if (ws) this.tilingManager.tileWorkspaceWindows(ws, win, mon);
-    }
-
-    onWindowUnmaximized(window) {
-        const workspace = window.get_workspace();
-        if (!workspace) return;
-
-        WindowState.remove(window, 'openedMaximized');
-
-        const monitor = window.get_monitor();
-        const workspaceWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor);
-
-        if (workspaceWindows.length > 1) {
-            // Restore preferred size if it was edge-constrained or smart-resized
-            if (WindowState.get(window, 'isConstrainedByMosaic')) {
-                this.tilingManager.restorePreferredSize(window);
-            }
-
-            this.tilingManager.tileWorkspaceWindows(workspace, window, monitor);
-        }
     }
 
     handleExclusionStateChange(window) {
@@ -656,6 +667,10 @@ export const WindowHandler = GObject.registerClass({
         const overflowedWorkspaces = new Set();
 
         while (this._evaluationQueue.length > 0) {
+            // Still queued while it waits, so a second producer's enqueue dedupes against it.
+            const head = this._evaluationQueue[0].window;
+            if (this._focusVerdictWatches.has(head) && !(await this._awaitFocusVerdict(head)))
+                return;
             let { window, workspace, monitor } = this._evaluationQueue.shift();
             WindowState.remove(window, 'pendingInQueue');
             WindowState.set(window, 'lastEvaluatedAt', monotonicNow());
@@ -683,6 +698,57 @@ export const WindowHandler = GObject.registerClass({
 
         this._isEvaluatingQueue = false;
         this._ext.resizeHandler?.flushQueueDeferredRetiles();
+    }
+
+    // meta_window_show emits 'shown' only once it has focused the window, queued its focus
+    // behind a stage grab or denied it, and every producer of an arrival runs before that.
+    _watchFocusVerdict(window) {
+        const watch = { ids: [], timeoutId: 0, waiter: null };
+        watch.ids.push(window.connect('shown', () =>
+            this._settleFocusVerdict(window, this._readFocusVerdict(window))));
+        watch.ids.push(window.connect('unmanaged', () => this._settleFocusVerdict(window, null)));
+        this._focusVerdictWatches.set(window, watch);
+    }
+
+    _settleFocusVerdict(window, verdict) {
+        const watch = this._focusVerdictWatches.get(window);
+        if (!watch) return;
+        this._focusVerdictWatches.delete(window);
+        for (const id of watch.ids) window.disconnect(id);
+        if (watch.timeoutId) this._timeoutRegistry.remove(watch.timeoutId);
+        if (verdict) {
+            WindowState.set(window, 'focusVerdict', verdict);
+            Logger.log(`Focus verdict for ${window.get_id()}: ${verdict}`);
+        }
+        watch.waiter?.(true);
+    }
+
+    // Resolves false only when the handler is torn down mid-wait.
+    _awaitFocusVerdict(window) {
+        const watch = this._focusVerdictWatches.get(window);
+        if (!watch) return Promise.resolve(true);
+        // Mutter doesn't show a window off the active workspace until the user goes there.
+        if (!window.located_on_workspace(global.workspace_manager.get_active_workspace())) {
+            this._settleFocusVerdict(window, null);
+            return Promise.resolve(true);
+        }
+        return new Promise(resolve => {
+            watch.waiter = resolve;
+            // A window that never shows keeps the arrival rules it had before.
+            watch.timeoutId = this._timeoutRegistry.add(constants.FOCUS_VERDICT_MAX_WAIT_MS, () => {
+                watch.timeoutId = 0;
+                this._settleFocusVerdict(window, null);
+                return GLib.SOURCE_REMOVE;
+            }, 'windowHandler_focusVerdict');
+        });
+    }
+
+    // A stage grab (overview, modal, menu) makes Mutter queue the focus until it ends rather
+    // than deny it; only a denial that overlaps the focus window sets demands-attention.
+    _readFocusVerdict(window) {
+        if (window.has_focus()) return 'granted';
+        if (global.stage.get_grab_actor() && !window.demands_attention) return 'queued';
+        return 'denied';
     }
 
     // Recover from a workspace removed mid-flight (async smart resize can leave index -1),
@@ -714,7 +780,7 @@ export const WindowHandler = GObject.registerClass({
             Logger.log(`Evaluation queue: User switched to WS-${activeWorkspace.index()} during processing (batch started on WS-${state.batchActiveWorkspace.index()}) - following user`);
             state.lastOverflowWorkspace = null;
             overflowedWorkspaces.clear();
-            window.change_workspace(activeWorkspace);
+            moveWindowToWorkspace(window, activeWorkspace, 'queue-follow-user');
             return activeWorkspace;
         }
 
@@ -736,7 +802,7 @@ export const WindowHandler = GObject.registerClass({
         Logger.log(`Evaluation queue: cascading window ${window.get_id()} to overflow destination WS-${dest.index()}`);
         if (window.get_workspace() !== dest) {
             WindowState.set(window, 'movedByOverflow', true);
-            window.change_workspace(dest);
+            moveWindowToWorkspace(window, dest, 'queue-overflow');
         }
         return dest;
     }
@@ -800,7 +866,8 @@ export const WindowHandler = GObject.registerClass({
         // Save preferred size after sacred checks, to avoid capturing monitor-sized dimensions
         this.tilingManager.savePreferredSize(window);
 
-        if (arrivedFromDnD) {
+        // A maximized arrival was never shrunk, so its preferred size is the pre-maximize one.
+        if (arrivedFromDnD && !this.windowingManager.isMaximizedOrFullscreen(window)) {
             this._handleDnDArrival(window, workspace, monitor);
         }
 
@@ -1005,6 +1072,9 @@ export const WindowHandler = GObject.registerClass({
 
     onWindowCreated(window) {
         this.windowingManager.invalidateWindowsCache();
+        // Only a brand-new window gets a focus verdict; one moved between workspaces also
+        // arrives, but Mutter has nothing to decide about it.
+        this._watchFocusVerdict(window);
 
         // Before any tiling runs, so the window never enters the mosaic
         if (this._takeShiftLaunch(window)) {
@@ -1019,7 +1089,18 @@ export const WindowHandler = GObject.registerClass({
             Logger.log(`Window ${window.get_id()} opened maximized - marked for auto-tile check`);
         }
 
-        const processWindowCallback = () => this._processCreatedWindow(window);
+        // A readiness retry can fire after placement (for example when the user
+        // maximizes the window), and creation logic would then run against a window
+        // that is no longer being created. One resolution per window.
+        const processWindowCallback = () => {
+            if (WindowState.get(window, 'creationResolved')) {
+                Logger.log(`Window ${window.get_id()} creation already resolved; ignoring late readiness retry`);
+                return GLib.SOURCE_REMOVE;
+            }
+            const result = this._processCreatedWindow(window);
+            if (result === GLib.SOURCE_REMOVE) WindowState.set(window, 'creationResolved', true);
+            return result;
+        };
 
         const actor = window.get_compositor_private();
         if (actor) {
@@ -1066,12 +1147,13 @@ export const WindowHandler = GObject.registerClass({
                 if (signalId) actor.disconnect(signalId);
                 if (timeoutId) this._timeoutRegistry.remove(timeoutId);
 
+                // Placement can unmaximize in place; the notify handler has to see that flip.
+                this.connectWindowSignals(window);
+
                 if (processWindowCallback() === GLib.SOURCE_CONTINUE) {
                     // Gate closed (e.g. wm_class still unset); retry on state changes
                     this._awaitWindowReadiness(window, () => processWindowCallback() === GLib.SOURCE_REMOVE);
                 }
-
-                this.connectWindowSignals(window);
             };
 
             // USE MAPPED SIGNAL: Triggers when the window is added to the scene but before paint.
@@ -1097,19 +1179,27 @@ export const WindowHandler = GObject.registerClass({
             }, 'windowHandler_mapSafety');
         } else {
             // Fallback for non-actor windows (rare in Shell): same signal-driven gate
+            this.connectWindowSignals(window);
             if (processWindowCallback() === GLib.SOURCE_CONTINUE)
                 this._awaitWindowReadiness(window, () => processWindowCallback() === GLib.SOURCE_REMOVE);
-            this.connectWindowSignals(window);
         }
     }
 
     // Runs once the window is ready enough to place. SOURCE_CONTINUE re-arms the readiness
     // gate; SOURCE_REMOVE means placement is resolved (tiled, isolated, queued, or deferred).
+    _isCreatedWindowReady(window, workspace, monitor) {
+        return monitor !== null &&
+            window.wm_class !== null &&
+            isWindowAlive(window) &&
+            workspace.list_windows().length !== 0 &&
+            !window.is_hidden();
+    }
+
     _processCreatedWindow(window) {
         const monitor = window.get_monitor();
         const workspace = window.get_workspace();
 
-        if (!this._isWindowReadyForArrival(window, workspace, monitor))
+        if (!this._isCreatedWindowReady(window, workspace, monitor))
             return GLib.SOURCE_CONTINUE;
 
         if (this.windowingManager.isExcluded(window)) {
@@ -1119,11 +1209,24 @@ export const WindowHandler = GObject.registerClass({
             return GLib.SOURCE_REMOVE;
         }
 
-        this._captureOpeningSize(window, workspace, monitor);
+        const openedMaximized = WindowState.get(window, 'openedMaximized') === true;
+        const nowMaximized = this.windowingManager.isMaximizedOrFullscreen(window);
 
-        if (this.windowingManager.isMaximizedOrFullscreen(window)) {
+        if (openedMaximized && nowMaximized) {
+            this._captureOpeningSize(window, workspace, monitor, true);
             return this._handleSacredCreated(window, workspace, monitor);
         }
+
+        if (nowMaximized || openedMaximized) {
+            // The window changed state while the creation gate was still closed, after
+            // the arrival pass had already placed it. Its size targets belong to that
+            // pass; capturing the frame it happens to have now would overwrite them.
+            Logger.log(`Window ${window.get_id()} changed state while creation gate was closed; queueing for evaluation`);
+            this.enqueueWindowForEvaluation(window, workspace, monitor);
+            return GLib.SOURCE_REMOVE;
+        }
+
+        this._captureOpeningSize(window, workspace, monitor, false);
 
         if (this._restoreExistingSacredForIncomingWindow(window, workspace, monitor, 'onWindowCreated')) {
             return GLib.SOURCE_REMOVE;
@@ -1142,17 +1245,9 @@ export const WindowHandler = GObject.registerClass({
         return GLib.SOURCE_REMOVE;
     }
 
-    _isWindowReadyForArrival(window, workspace, monitor) {
-        return monitor !== null &&
-            window.wm_class !== null &&
-            isWindowAlive(window) &&
-            workspace.list_windows().length !== 0 &&
-            !window.is_hidden();
-    }
-
     // Use saved_rect for natural size (get_frame_rect matches monitor if Maximized).
-    _captureOpeningSize(window, workspace, monitor) {
-        if (!this.windowingManager.isMaximizedOrFullscreen(window)) {
+    _captureOpeningSize(window, workspace, monitor, maximized) {
+        if (!maximized) {
             // ONLY save preferred size if the window is NOT maximized/fullscreen upon creation.
             // This prevents capturing "almost-maximized" frames during the opening animation.
             this.tilingManager.savePreferredSize(window);
@@ -1242,6 +1337,9 @@ export const WindowHandler = GObject.registerClass({
         // deferred entrance once the actor is actually mapped.
         if (!this.shouldSkipSlideIn(window)) {
             WindowState.set(window, 'pendingFirstPlacement', true);
+            // The overview reports visible through its whole exit animation, so this also
+            // marks windows that map while it is closing.
+            if (Main.overview.visible) WindowState.set(window, 'overviewArrival', true);
             const actor = window.get_compositor_private();
             // onWindowCreated races independently and may have already started (or
             // queued) the real entrance ease by the time this runs. Resetting opacity
@@ -1260,11 +1358,19 @@ export const WindowHandler = GObject.registerClass({
             const scheduleFirstPlacementFailsafe = () => {
                 this._timeoutRegistry.add(constants.SLIDE_IN_FAILSAFE_MS, () => {
                     if (!WindowState.get(window, 'pendingFirstPlacement')) return GLib.SOURCE_REMOVE;
+                    // An open overview means the claim is parked in the model, not stranded;
+                    // the hidden flush settles it at the slot. Only rescue it once the overview
+                    // is gone and nothing is animating it.
+                    if (Main.overview.visible) {
+                        scheduleFirstPlacementFailsafe();
+                        return GLib.SOURCE_REMOVE;
+                    }
                     if (this._ext.animationsManager.hasActiveOrPendingEntrance(window)) {
                         scheduleFirstPlacementFailsafe();
                         return GLib.SOURCE_REMOVE;
                     }
                     WindowState.remove(window, 'pendingFirstPlacement');
+                    WindowState.remove(window, 'entranceIntroduced');
                     const a = isWindowAlive(window) ? window.get_compositor_private() : null;
                     if (a && !a.is_destroyed()) a.opacity = 255;
                     return GLib.SOURCE_REMOVE;
@@ -1287,7 +1393,7 @@ export const WindowHandler = GObject.registerClass({
             if (frame.width <= 0 || frame.height <= 0)
                 return false;
 
-            this._handleCrossWorkspaceDnD(WINDOW, WORKSPACE);
+            const isInternalMove = this._handleCrossWorkspaceDnD(WINDOW, WORKSPACE);
 
             // Mark window as waiting for geometry; prevents premature overflow
             WindowState.set(WINDOW, 'waitingForGeometry', true);
@@ -1302,7 +1408,7 @@ export const WindowHandler = GObject.registerClass({
                     WindowState.remove(WINDOW, 'arrivalPending');
                     return GLib.SOURCE_REMOVE;
                 }
-                return this.waitForGeometry(WINDOW, WORKSPACE, MONITOR);
+                return this.waitForGeometry(WINDOW, WORKSPACE, MONITOR, isInternalMove);
             }, 'windowHandler_geometryCheck');
 
             return true;
@@ -1318,7 +1424,16 @@ export const WindowHandler = GObject.registerClass({
 
     // Detect a DnD across workspaces: window was just removed from a different
     // workspace within SAFETY_TIMEOUT_BUFFER_MS, so this add is the drop side.
+    // Extension-initiated moves carry a mark and never reach the heuristic.
     _handleCrossWorkspaceDnD(WINDOW, WORKSPACE) {
+        const move = consumeExpectedMove(WINDOW, WORKSPACE);
+        if (move) {
+            Logger.log(`Cross-workspace arrival of ${WINDOW.get_id()} is an internal move (${move.reason})`);
+            WindowState.remove(WINDOW, 'previousWorkspace');
+            WindowState.remove(WINDOW, 'removedTimestamp');
+            return true;
+        }
+
         const previousWorkspaceIndex = WindowState.get(WINDOW, 'previousWorkspace');
         const removedTimestamp = WindowState.get(WINDOW, 'removedTimestamp');
         const timeSinceRemoved = removedTimestamp ? monotonicNow() - removedTimestamp : Infinity;
@@ -1326,14 +1441,23 @@ export const WindowHandler = GObject.registerClass({
         const isCrossWorkspaceDrop = previousWorkspaceIndex !== undefined
             && previousWorkspaceIndex !== WORKSPACE.index()
             && timeSinceRemoved < constants.SAFETY_TIMEOUT_BUFFER_MS;
-        if (!isCrossWorkspaceDrop || WindowState.get(WINDOW, 'movedByOverflow')) return;
+        if (!isCrossWorkspaceDrop || WindowState.get(WINDOW, 'movedByOverflow')) return false;
 
         // Mark as DnD arrival; triggers expansion after tiling
         WindowState.set(WINDOW, 'arrivedFromDnD', true);
 
         WindowState.remove(WINDOW, 'previousWorkspace');
         WindowState.remove(WINDOW, 'removedTimestamp');
-        WindowState.remove(WINDOW, 'manualWorkspaceMove');
+        return false;
+    }
+
+    // The switch animation has to finish before tiling lands on the destination,
+    // whether the move came from a user drop or from this extension.
+    _isCrossWorkspaceArrival(WINDOW, WORKSPACE, isInternalMove) {
+        if (isInternalMove || WindowState.get(WINDOW, 'arrivedFromDnD') || WindowState.get(WINDOW, 'movedByOverflow'))
+            return true;
+        const previousWorkspaceIndex = WindowState.get(WINDOW, 'previousWorkspace');
+        return previousWorkspaceIndex !== undefined && previousWorkspaceIndex !== WORKSPACE.index();
     }
 
     onWindowRemoved(workspace, window) {
@@ -1426,7 +1550,7 @@ export const WindowHandler = GObject.registerClass({
         });
     }
 
-    waitForGeometry(WINDOW, WORKSPACE, MONITOR) {
+    waitForGeometry(WINDOW, WORKSPACE, MONITOR, isInternalMove = false) {
         const rect = WINDOW.get_frame_rect();
 
         if (rect.width > 0 && rect.height > 0) {
@@ -1448,6 +1572,7 @@ export const WindowHandler = GObject.registerClass({
                 Logger.log('Skipping early tile in waitForGeometry - window was moved by overflow (Flags cleared to prevent leakage)');
                 WindowState.remove(WINDOW, 'movedByOverflow');
                 WindowState.remove(WINDOW, 'arrivalPending');
+                this._replayStrandedEntrance(WINDOW);
                 return GLib.SOURCE_REMOVE;
             }
 
@@ -1468,10 +1593,7 @@ export const WindowHandler = GObject.registerClass({
                 this.enqueueWindowForEvaluation(WINDOW, WORKSPACE, MONITOR);
             };
 
-            const isDnDArrival = WindowState.get(WINDOW, 'arrivedFromDnD');
-            const previousWorkspaceIndex = WindowState.get(WINDOW, 'previousWorkspace');
-
-            if (isDnDArrival || WindowState.get(WINDOW, 'movedByOverflow') || (previousWorkspaceIndex !== undefined && previousWorkspaceIndex !== WORKSPACE.index())) {
+            if (this._isCrossWorkspaceArrival(WINDOW, WORKSPACE, isInternalMove)) {
                 Logger.log('Cross-workspace move: Waiting for workspace animation');
                 afterWorkspaceSwitch(performTiling, this._ext._timeoutRegistry);
             } else {

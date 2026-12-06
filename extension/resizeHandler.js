@@ -32,6 +32,7 @@ export const ResizeHandler = GObject.registerClass({
         this._lastResizeTime = 0;
         this._lastTileTime = 0;
         this._manualResizeWindowId = null;
+        this._resizeStart = null;
         this._pendingResizeTick = null;
         this._resizeTickCancel = null;
         this._queueDeferredRetiles = [];
@@ -171,6 +172,14 @@ export const ResizeHandler = GObject.registerClass({
         // Null grabpo = keyboard resize. Suppress onSizeChanged retiles until onResizeEnd.
         this._keyboardResizingWindowId = grabpo === null ? window.get_id() : null;
 
+        const frame = window.get_frame_rect();
+        this._resizeStart = {
+            id: window.get_id(),
+            width: frame.width,
+            height: frame.height,
+            smartTarget: WindowState.get(window, 'targetSmartResizeSize'),
+            restoredTarget: WindowState.get(window, 'targetRestoredSize'),
+        };
         // Always clear pending resize targets so manual resize takes precedence
         WindowState.set(window, 'targetSmartResizeSize', null);
         WindowState.remove(window, 'targetRestoredSize');
@@ -182,6 +191,7 @@ export const ResizeHandler = GObject.registerClass({
         // Keep resizingWindowId set during final retile to prevent animation jiggle
         this._keyboardResizingWindowId = null;
         Logger.log(`Resize ended for window ${window.get_id()}`);
+        if (this._endUntouchedResize(window)) return;
 
         this._manualResizeWindowId = null;
         // The final retile below supersedes any tick still queued; one firing after
@@ -216,6 +226,25 @@ export const ResizeHandler = GObject.registerClass({
 
         // Clear resizing state AFTER final retile to prevent animation jiggle on drop
         this.animationsManager.setResizingWindow(null);
+    }
+
+    // The settle grace a resize end arms would swallow the next real resize for a second, and the
+    // targets cleared on begin were never overridden by the user.
+    _endUntouchedResize(window) {
+        const start = this._resizeStart;
+        this._resizeStart = null;
+        const frame = window.get_frame_rect();
+        if (start?.id !== window.get_id() || frame.width !== start.width || frame.height !== start.height)
+            return false;
+
+        Logger.log(`Resize of ${window.get_id()} ended without a size change; nothing to do`);
+        if (start.smartTarget) WindowState.set(window, 'targetSmartResizeSize', start.smartTarget);
+        if (start.restoredTarget) WindowState.set(window, 'targetRestoredSize', start.restoredTarget);
+        this._manualResizeWindowId = null;
+        this._cancelResizeTick();
+        this.tilingManager.isResizing = false;
+        this.animationsManager.setResizingWindow(null);
+        return true;
     }
 
     _fixEdgeTiledSizesOnResizeEnd(window, zone, grabpo) {
@@ -266,6 +295,8 @@ export const ResizeHandler = GObject.registerClass({
 
     onSizeChange = (_, win, mode) => {
         const window = win.meta_window;
+        if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE)
+            this._ext.animationsManager?.releaseSizeClaim(window);
         if (!this.windowingManager.isExcluded(window)) {
             if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE) {
                 this.tryEnterSacred(window);
@@ -282,8 +313,11 @@ export const ResizeHandler = GObject.registerClass({
     // the pending flag below makes calling it twice for the same transition safe.
     // size-change fires BEFORE window-created for new windows, so a window with no
     // preferredSize/openingSize hasn't been through onWindowCreated yet; if it's already
-    // maximized it was born that way and skips isolation.
+    // maximized it was born that way and skips isolation. A missing size alone isn't
+    // proof once creation resolved: a window that went fullscreen before its first map
+    // can stay size-less, and flagging it then swallows every later maximize.
     _detectBornMaximized(window) {
+        if (WindowState.get(window, 'creationResolved')) return false;
         if (!WindowState.get(window, 'preferredSize') &&
             !WindowState.get(window, 'openingSize') &&
             this.windowingManager.isMaximizedOrFullscreen(window)) {
@@ -316,7 +350,7 @@ export const ResizeHandler = GObject.registerClass({
             return;
         }
         if (!this.windowingManager.isMaximizedOrFullscreen(window) ||
-            this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor).length <= 1) {
+            this.windowingManager.getMosaicOccupants(workspace, monitor).length <= 1) {
             return;
         }
 
@@ -333,7 +367,7 @@ export const ResizeHandler = GObject.registerClass({
 
             const currentWorkspace = window.get_workspace();
             const currentMonitor = window.get_monitor();
-            if (!currentWorkspace || this.windowingManager.getMonitorWorkspaceWindows(currentWorkspace, currentMonitor).length <= 1) {
+            if (!currentWorkspace || this.windowingManager.getMosaicOccupants(currentWorkspace, currentMonitor).length <= 1) {
                 Logger.log(`[SACRED-ENTER] Window ${window.get_id()} workspace no longer occupied - nothing to do`);
                 return GLib.SOURCE_REMOVE;
             }
@@ -396,7 +430,7 @@ export const ResizeHandler = GObject.registerClass({
     _ignoreSizeChange(window, rect) {
         if (!this.windowingManager.isRelated(window)) return true;
         // Windows pending in the evaluation queue haven't been processed yet, so ignore size changes
-        if (WindowState.get(window, 'pendingInQueue')) return true;
+        if (WindowState.get(window, 'pendingInQueue') || WindowState.get(window, 'awaitingRestoredSize')) return true;
         // A thumbnail's frame can still land a resize that was in flight when it shrank. Its new
         // proportions no longer match the slot the layout reserved, so the mosaic lays out again
         // or the desktop and the overview disagree on its size.

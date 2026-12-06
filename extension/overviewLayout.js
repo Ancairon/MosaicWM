@@ -9,8 +9,8 @@ import { WINDOW_SPACING } from './constants.js';
 const OVERVIEW_SHRINK_FACTOR = 0.88;
 const SACRED_OVERVIEW_SHRINK_FACTOR = 0.64;
 
-// Overview clones expose the window directly or behind .source depending on where the
-// shell built them, so never reach for .metaWindow on its own.
+// Overview clones reveal the window directly or via .source based on where the
+// shell created them, so never use .metaWindow by itself.
 function metaWindowOf(clone) {
     return clone.metaWindow || clone.source?.metaWindow;
 }

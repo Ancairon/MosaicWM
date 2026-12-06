@@ -11,13 +11,15 @@ import * as WindowState from './windowState.js';
 import { MINIATURE_ANIM_KIND } from './windowState.js';
 import { getAnimationsEnabled, getSlowDownFactor } from './timing.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
-import { followResize } from './resizeFollower.js';
+import { followResize, pinFrameCorner, visibleFrameOrigin } from './resizeFollower.js';
+import { HOUSE_EASE, REFLOW_EASE } from './easing.js';
 
 import GObject from 'gi://GObject';
 
 const ANIMATION_DURATION = constants.ANIMATION_DURATION_MS;
 const ANIMATION_MODE = Clutter.AnimationMode.EASE_OUT_BACK;
 const ANIMATION_MODE_SUBTLE = Clutter.AnimationMode.EASE_OUT_QUAD;
+const USE_HOUSE_CURVE = constants.ANIMATION_EASING === 'house';
 
 export const AnimationsManager = GObject.registerClass({
     GTypeName: 'MosaicAnimationsManager',
@@ -30,8 +32,12 @@ export const AnimationsManager = GObject.registerClass({
         this._isDragging = false;
         this._animatingWindows = new Map(); // Window ID -> actor, drives animations-completed signal
         this._animatingTargets = new Map(); // Window ID -> last targetRect, to detect redundant retile calls
+        this._translationTimelines = new Map(); // Window ID -> Clutter.Timeline owning translation_x/y
+        this._opacityTimelines = new Map(); // Window ID -> { timeline, actor } owning the entrance fade
         this._pendingEntranceEases = new Map(); // Window ID -> ease params, for entrances deferred until the actor is mapped
+        this._heldReTiling = null; // pass waiting for an unmapped entrant, so push and entrance start together
         this._resizeFollowers = new Map(); // Window ID -> follower keeping a slow client's actor at its slot
+        this._sizeLegs = new Map(); // Window ID -> drops the size leg riding a translation timeline
         this._justEndedDrag = false;
         this._resizingWindowId = null;
         this._timeoutRegistry = null;
@@ -40,14 +46,16 @@ export const AnimationsManager = GObject.registerClass({
         this._membershipChangeBounce = false;
     }
 
-    // Runs even with animations off: it's the only signal that the drop will be refused, and
-    // honouring the preference here would turn the refusal into nothing happening at all.
+    // It runs without needing animations; it is the only sign that a removal gets refused, and
+    // seeing the choice here would erase that refusal.
     shakeRefusal(actor) {
         if (!actor || actor.is_destroyed?.()) return;
 
-        // home has to be a resting value. While another ease owns translation_x, reading it
-        // would capture a frame and the hops below would park the actor on that frame.
+        // The property named home must be idle. If another easing handles translation_x, checking
+        // it would stall the actor on that frame before later steps advance him.
         if (actor.get_transition('translation-x')) return;
+        const window = actor.get_meta_window?.();
+        if (window && this._translationTimelines.has(window.get_id())) return;
 
         const step = Math.ceil(constants.REFUSAL_SHAKE_MS / 4);
         const home = actor.translation_x;
@@ -90,7 +98,12 @@ export const AnimationsManager = GObject.registerClass({
         for (const [id, actor] of this._animatingWindows) {
             let stale;
             try {
-                stale = !actor || actor.is_destroyed() || !actor.get_transition('translation_x');
+                // The house path owns translation through a timeline, so the transition probe
+                // the Clutter path relies on would read it as already finished.
+                stale = !actor || actor.is_destroyed() ||
+                    (USE_HOUSE_CURVE
+                        ? !this._translationTimelines.get(id)?.is_playing()
+                        : !actor.get_transition('translation_x'));
             } catch (_e) {
                 // Actor's underlying GObject was fully disposed (e.g. window destroyed
                 // mid-animation), not merely Clutter-destroyed, so any method call
@@ -98,6 +111,7 @@ export const AnimationsManager = GObject.registerClass({
                 stale = true;
             }
             if (stale) {
+                this._stopTranslationTimeline(id);
                 this._animatingWindows.delete(id);
                 this._animatingTargets.delete(id);
             }
@@ -135,8 +149,8 @@ export const AnimationsManager = GObject.registerClass({
     shouldAnimateWindow(window, draggedWindow = null, allowDuringResize = false) {
         if (!getAnimationsEnabled()) return false;
         if (Main.overview.visible) return false;
-        // During active resize, position all sibling windows instantly (real-time retile).
-        // The actively resized window itself may still animate when explicitly allowed.
+        // During active resize, siblings are positioned instantly (real-time retile); the
+        // actively resized window itself may still animate when explicitly allowed.
         if (this._resizingWindowId !== null) {
             if (allowDuringResize && this._resizingWindowId === window.get_id())
                 return true;
@@ -162,22 +176,29 @@ export const AnimationsManager = GObject.registerClass({
             userOp = false,
             firstPlacement = false,
             slideInOffset = null,
-            allowDuringResize = false,
+            hold = null,
         } = options;
-        return { duration, mode, onComplete, draggedWindow, subtle, userOp, firstPlacement, slideInOffset, allowDuringResize };
+        return { duration, mode, onComplete, draggedWindow, subtle, userOp, firstPlacement, slideInOffset, hold };
     }
 
-    animateWindow(window, targetRect, options = {}) {
-        const { duration, mode, onComplete, draggedWindow, subtle, userOp, firstPlacement, slideInOffset, allowDuringResize } =
-            this._animOptions(options);
-
-        // These paths move the frame without an ease to re-aim a follower, so one still holding an
-        // earlier slot would draw the window at the wrong size.
+    _skipsFullEntrance(window, targetRect, { draggedWindow, firstPlacement, userOp, onComplete, allowDuringResize }) {
         if (!this.shouldAnimateWindow(window, draggedWindow, allowDuringResize)) {
             this._cancelResizeFollower(window.get_id(), { resetScale: true });
             this._applyWithoutAnimation(window, targetRect, { userOp, firstPlacement, onComplete });
-            return;
+            return true;
         }
+
+        return false;
+    }
+
+    animateWindow(window, targetRect, options = {}) {
+        const { duration, mode, onComplete, draggedWindow, subtle, userOp, firstPlacement, slideInOffset, hold } =
+            this._animOptions(options);
+        const ease = options.ease ?? null;
+        const allowDuringResize = options.allowDuringResize === true;
+
+        if (this._skipsFullEntrance(window, targetRect, { draggedWindow, firstPlacement, userOp, onComplete, allowDuringResize }))
+            return;
 
         const windowActor = window.get_compositor_private();
         if (!windowActor) {
@@ -186,9 +207,9 @@ export const AnimationsManager = GObject.registerClass({
             return;
         }
 
-        // A miniature restore animates scale on this same actor and owns recovery
-        // if we cut it off below (see continueScaleUp in miniature.js), so piling our
-        // own scale ease on top would fight it for the same property.
+        // A tiny restore effect animates scale on this actor and takes recovery when cut (see
+        // continueScaleUp in miniature.js); adding our own scale easing on top clashes with it for
+        // the same property.
         const skipScale = WindowState.get(window, MINIATURE_ANIM_KIND) !== undefined;
 
         if (this._isRedundantRetile(window, targetRect, skipScale)) {
@@ -203,9 +224,11 @@ export const AnimationsManager = GObject.registerClass({
         const currentTy = windowActor.translation_y;
         const currentScaleX = windowActor.scale_x;
         const currentScaleY = windowActor.scale_y;
+        const visibleOrigin = skipScale ? null : visibleFrameOrigin(window, windowActor);
 
-        // remove_all_transitions fires old onStopped(isFinished=false);
-        // the guard at the ease callback returns early without double cleanup.
+        // Triggering remove_all_transitions initiates the prior onStopped(isFinished=false); the
+        // check inside the ease callback exits immediately, avoiding duplicate shutdown.
+        this._stopTranslationTimeline(window.get_id());
         windowActor.remove_all_transitions();
         this._cancelResizeFollower(window.get_id());
 
@@ -223,19 +246,16 @@ export const AnimationsManager = GObject.registerClass({
         const animationMode = this._pickAnimationMode({ mode, subtle, firstPlacement });
 
         this._primeAndEase(window, windowActor, targetRect, {
-            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset,
-            userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete,
+            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset, visibleOrigin,
+            userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease,
         });
     }
 
     // Sets the actor's starting transform (the "no jump" continuity math) and the real
     // frame move together, then hands off to whichever ease path applies.
     _primeAndEase(window, windowActor, targetRect, opts) {
-        const { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset,
-            userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete } = opts;
-
-        const { initialTx, initialTy, initialScaleX, initialScaleY } = this._computeInitialTransform(
-            { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset });
+        const { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset, visibleOrigin,
+            userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease } = opts;
 
         WindowState.set(window, 'isMosaicResizing', true);
         // A pure move applies to the actor's allocation immediately, but a Wayland
@@ -247,13 +267,28 @@ export const AnimationsManager = GObject.registerClass({
         // covered by the scale animation below, which doesn't depend on this.
         MosaicConstraints.moveThenCommit(window, targetRect, userOp);
 
+        const { initialTx, initialTy, initialScaleX, initialScaleY } = this._computeInitialTransform({
+            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset,
+            drawnFrame: window.get_frame_rect(), visibleOrigin,
+        });
         windowActor.set_translation(initialTx, initialTy, 0);
         if (!skipScale) {
-            windowActor.set_pivot_point(0, 0);
+            pinFrameCorner(window, windowActor);
             windowActor.set_scale(initialScaleX, initialScaleY);
         }
 
-        const easeParams = { effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect };
+        // The slide start is now a real visual position; later passes in the same
+        // burst measure it and re-aim from it instead of deriving a fresh offset.
+        if (firstPlacement) WindowState.set(window, 'entranceIntroduced', true);
+
+        const easeParams = { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease };
+
+        // A reflow with an unmapped entrant parks every actor here instead of starting piecemeal;
+        // the pass that starts the slide must start the push on the same frame.
+        if (hold) {
+            hold.entries.push({ window, windowActor, easeParams });
+            return;
+        }
 
         // Clutter silently skips implicit transitions on actors that aren't mapped yet
         // (should_skip_implicit_transition in clutter-actor.c) and just snaps to the
@@ -269,14 +304,14 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     _applyWithoutAnimation(window, targetRect, { userOp, firstPlacement, onComplete }) {
-        // move_resize_frame is a no-op while the overview is open (Mutter discards it), and
-        // the flush places this window for real once it hides, so skip entirely rather than
-        // snapping to a position that never took effect and losing the animation.
+        // A slide in flight keeps running; it eases translation to 0 on whatever frame this
+        // commits. Stopping it parks the actor at its offset while it still reads as animating,
+        // so later retiles skip it as redundant.
+        // move_resize_frame is a no-op while the overview is open (Mutter discards it). A window
+        // parked while the grid still accepts arrivals has to be visible in it; one that arrives
+        // during the exit stays invisible so the cut can run its entrance.
         if (Main.overview.visible) {
-            // The map-time opacity=0 still has to be cleared here: no ease is running to do it,
-            // so the window would sit invisible until the 1s failsafe pops it in.
-            if (firstPlacement) {
-                WindowState.remove(window, 'pendingFirstPlacement');
+            if (firstPlacement && !Main.overview.closing) {
                 const actor = window.get_compositor_private();
                 if (actor && !actor.is_destroyed()) actor.opacity = 255;
             }
@@ -289,6 +324,7 @@ export const AnimationsManager = GObject.registerClass({
         this._clearMosaicResizingSoon(window);
         if (firstPlacement) {
             WindowState.remove(window, 'pendingFirstPlacement');
+            WindowState.remove(window, 'entranceIntroduced');
             const actor = window.get_compositor_private();
             if (actor) actor.opacity = 255;
         }
@@ -297,17 +333,60 @@ export const AnimationsManager = GObject.registerClass({
 
     _applyNoActor(window, targetRect, { firstPlacement, onComplete }) {
         Logger.log(`No actor for window ${window.get_id()}, skipping animation`);
+        this._stopTranslationTimeline(window.get_id());
         WindowState.set(window, 'isMosaicResizing', true);
         MosaicConstraints.commitRegion(window, targetRect);
         this._clearMosaicResizingSoon(window);
-        if (firstPlacement) WindowState.remove(window, 'pendingFirstPlacement');
+        if (firstPlacement) {
+            WindowState.remove(window, 'pendingFirstPlacement');
+            WindowState.remove(window, 'entranceIntroduced');
+        }
         if (onComplete) onComplete();
+    }
+
+    // The overview's exit already carried the arrival to the desktop; an entrance started
+    // afterwards replays a motion the user just watched.
+    settleOverviewArrival(window, targetRect) {
+        const windowActor = window.get_compositor_private();
+        this._stopTranslationTimeline(window.get_id());
+        this._stopOpacityTimeline(window.get_id());
+        if (windowActor && !windowActor.is_destroyed()) {
+            windowActor.remove_all_transitions();
+            windowActor.set_translation(0, 0, 0);
+            windowActor.opacity = 255;
+        }
+        this._animatingWindows.delete(window.get_id());
+        this._animatingTargets.delete(window.get_id());
+        WindowState.set(window, 'isMosaicResizing', true);
+        MosaicConstraints.commitRegion(window, targetRect);
+        this._clearMosaicResizingSoon(window);
+        WindowState.remove(window, 'pendingFirstPlacement');
+        WindowState.remove(window, 'entranceIntroduced');
+        WindowState.remove(window, 'overviewArrival');
+        this._checkAllAnimationsComplete();
+        Logger.log(`[ANIM-DIAG] settled overview arrival for ${window.get_id()}`);
+    }
+
+    // Both overview flushes converge here. The closing one only lands the frame. The one after
+    // the cut settles what the grid already showed and leaves an unseen window to the queued pass.
+    finishOverviewArrival(window, targetRect) {
+        if (Main.overview.visible || this.hasActiveOrPendingEntrance(window)) {
+            MosaicConstraints.commitRegion(window, targetRect);
+            return;
+        }
+        const windowActor = window.get_compositor_private();
+        const seenInGrid = windowActor && !windowActor.is_destroyed() && windowActor.opacity >= 255;
+        if (!getAnimationsEnabled() || seenInGrid) {
+            this.settleOverviewArrival(window, targetRect);
+            return;
+        }
+        MosaicConstraints.commitRegion(window, targetRect);
     }
 
     // Redundant retile to the same destination already in flight (e.g. the
     // window-open queue re-evaluates the same window ~100ms later). Restarting
-    // the ease would cut the original transition off before its EASE_OUT_BACK
-    // overshoot plays, replacing a full bounce with an imperceptible one.
+    // the ease would cut the original transition off before it settles,
+    // replacing a full movement with an imperceptible one.
     _isRedundantRetile(window, targetRect, skipScale) {
         const lastTarget = this._animatingTargets.get(window.get_id());
         // A skipScale delivery only ever applied position, so once the miniature ease that
@@ -330,18 +409,19 @@ export const AnimationsManager = GObject.registerClass({
         return ANIMATION_MODE;
     }
 
-    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset }) {
-        // idle  (currentTx=0): initialTx = frameX - targetX
-        // moving (currentTx!=0): initialTx = (frameX + currentTx) - targetX  (no jump)
-        // First placement has no prior visual position worth preserving, so start
-        // from the slide-in offset instead of the "no jump" continuity math.
-        const initialTx = slideInOffset ? slideInOffset.x : currentFrame.x + currentTx - targetRect.x;
-        const initialTy = slideInOffset ? slideInOffset.y : currentFrame.y + currentTy - targetRect.y;
+    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset, drawnFrame, visibleOrigin }) {
+        // The pivot sits on the frame corner, so translation starts from that corner's drawn
+        // position. A different start makes the hand-off jump. First placement has no earlier
+        // position worth keeping, so it starts from the slide-in offset.
+        const fromX = visibleOrigin?.x ?? currentFrame.x + currentTx;
+        const fromY = visibleOrigin?.y ?? currentFrame.y + currentTy;
+        const initialTx = slideInOffset ? slideInOffset.x : fromX - targetRect.x;
+        const initialTy = slideInOffset ? slideInOffset.y : fromY - targetRect.y;
 
-        // Same "no jump" logic, applied to visual size: preserves the actor's
-        // current on-screen size if a previous resize ease is still in flight.
-        const initialScaleX = targetRect.width > 0 ? (currentFrame.width * currentScaleX) / targetRect.width : 1;
-        const initialScaleY = targetRect.height > 0 ? (currentFrame.height * currentScaleY) / targetRect.height : 1;
+        // Same "no jump" logic, applied to visual size. The scale lands on the buffer still on
+        // screen, which only becomes the target once the client acks.
+        const initialScaleX = drawnFrame.width > 0 ? (currentFrame.width * currentScaleX) / drawnFrame.width : 1;
+        const initialScaleY = drawnFrame.height > 0 ? (currentFrame.height * currentScaleY) / drawnFrame.height : 1;
 
         return { initialTx, initialTy, initialScaleX, initialScaleY };
     }
@@ -349,14 +429,13 @@ export const AnimationsManager = GObject.registerClass({
     // Runs the actual translation/scale ease. Called either immediately from
     // animateWindow (actor already mapped) or later via runDeferredEntrance,
     // once windowHandler.js confirms the actor is mapped.
-    _runEntranceEase(window, windowActor, { effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect }) {
-        // Position keeps its own bounce; scale and opacity run as separate eases so
-        // they can use a different curve. EASE_OUT_BACK overshoots past its target
-        // and clamps there, so bundled into the same ease as translation it finishes
-        // (and visually settles) well before the bouncy slide-in does. A resize that
-        // overshoots reads as a glitch, and a fade that overshoots reads as already
-        // finished while the window is still visibly sliding.
-        if (!skipScale) {
+    _runEntranceEase(window, windowActor, { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease }) {
+        // On the house curve the size rides the translation timeline, so both land together and
+        // an ack mid-flight only changes which buffer gets stretched.
+        const sharedSize = !skipScale && USE_HOUSE_CURVE;
+        // Scale runs on its own subtle ease. EASE_OUT_BACK overshoots past its
+        // target and clamps there, and a resize that overshoots reads as a glitch.
+        if (!skipScale && !sharedSize) {
             this._resizeFollowers.set(window.get_id(), followResize(window, windowActor, targetRect, {
                 duration: effectiveDuration, mode: ANIMATION_MODE_SUBTLE, registry: this._timeoutRegistry,
             }));
@@ -366,16 +445,28 @@ export const AnimationsManager = GObject.registerClass({
         // knew where to slide in from. Needed even with no offset (e.g. the very
         // first window in an empty workspace), otherwise it never finishes fading in.
         if (firstPlacement) {
-            windowActor.ease({
-                opacity: 255,
-                duration: effectiveDuration,
-                mode: ANIMATION_MODE_SUBTLE,
-                onStopped: (isFinished) => {
-                    if (!isFinished) return;
-                    if (windowActor && !windowActor.is_destroyed())
-                        windowActor.opacity = 255;
-                }
+            if (USE_HOUSE_CURVE) {
+                this._startEntranceOpacity(window, windowActor, effectiveDuration);
+            } else {
+                windowActor.ease({
+                    opacity: 255,
+                    duration: effectiveDuration,
+                    mode: ANIMATION_MODE_SUBTLE,
+                    onStopped: (isFinished) => {
+                        if (!isFinished) return;
+                        if (windowActor && !windowActor.is_destroyed())
+                            windowActor.opacity = 255;
+                    }
+                });
+            }
+        }
+
+        if (USE_HOUSE_CURVE) {
+            this._easeTranslationWithBezier(window, windowActor, {
+                initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease,
+                size: sharedSize ? this._visualSizeLeg(window, windowActor, targetRect) : null,
             });
+            return;
         }
 
         windowActor.ease({
@@ -385,21 +476,183 @@ export const AnimationsManager = GObject.registerClass({
             mode: animationMode,
             onStopped: (isFinished) => {
                 if (!isFinished) return; // redirect in progress; new animation owns cleanup
-                if (windowActor && !windowActor.is_destroyed())
-                    windowActor.set_translation(0, 0, 0);
-                if (firstPlacement) WindowState.remove(window, 'pendingFirstPlacement');
-                this._animatingWindows.delete(window.get_id());
-                this._animatingTargets.delete(window.get_id());
-                this._checkAllAnimationsComplete();
-                WindowState.set(window, 'isMosaicResizing', false);
-                if (onComplete) onComplete();
+                this._finishTranslationEase(window, windowActor, { firstPlacement, onComplete });
             }
         });
+    }
+
+    // A Clutter ease only takes an enum curve, so a bezier drives translation from a timeline
+    // instead. Everything after the curve (cleanup, redirect, completion) is the same
+    // contract the Clutter path signs.
+    _easeTranslationWithBezier(window, windowActor, { initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease, size = null }) {
+        this.animateTranslation(window, windowActor, {
+            fromTx: initialTx,
+            fromTy: initialTy,
+            toTx: 0,
+            toTy: 0,
+            duration: effectiveDuration,
+            ease,
+            size,
+            onComplete: sizeStillOurs => {
+                if (sizeStillOurs) this._holdSlotUntilAck(window, windowActor, size.target, effectiveDuration);
+                this._finishTranslationEase(window, windowActor, { firstPlacement, onComplete });
+            },
+        });
+    }
+
+    _visualSizeLeg(window, windowActor, target) {
+        const frame = window.get_frame_rect();
+        return {
+            fromW: frame.width * windowActor.scale_x,
+            fromH: frame.height * windowActor.scale_y,
+            target,
+        };
+    }
+
+    // The leg already ends on the slot; a client that hasn't acked yet keeps being stretched to
+    // it until its buffer lands.
+    _holdSlotUntilAck(window, windowActor, target, duration) {
+        if (windowActor.is_destroyed()) return;
+        const frame = window.get_frame_rect();
+        const tol = constants.EASE_TARGET_TOLERANCE_PX;
+        if (Math.abs(frame.width - target.width) <= tol && Math.abs(frame.height - target.height) <= tol) {
+            windowActor.set_scale(1, 1);
+            return;
+        }
+        this._resizeFollowers.set(window.get_id(), followResize(window, windowActor, target, {
+            duration, mode: ANIMATION_MODE_SUBTLE, registry: this._timeoutRegistry,
+        }));
+    }
+
+    // Shared with the miniature path, whose leg ends on the slot rect instead of zero. A takeover
+    // stop stays silent; whoever interrupted owns translation from then on.
+    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, size = null }) {
+        const id = window.get_id();
+        this._stopTranslationTimeline(id);
+        // A clockless timeline never ticks; binding it to the actor picks up the stage view's clock.
+        const timeline = new Clutter.Timeline({
+            duration: Math.max(1, duration),
+            actor: windowActor,
+        });
+        this._translationTimelines.set(id, timeline);
+
+        timeline.connect('new-frame', tl => {
+            if (windowActor.is_destroyed()) {
+                tl.stop();
+                return;
+            }
+            const eased = (ease ?? HOUSE_EASE)(tl.get_progress());
+            windowActor.set_translation(
+                fromTx + (toTx - fromTx) * eased,
+                fromTy + (toTy - fromTy) * eased,
+                0);
+            if (sizeLeg) stretchTo(eased);
+        });
+        let sizeLeg = size;
+        // Reapplied on allocation too: the ack resizes the actor between ticks, and one frame drawn
+        // with the old scale on the new buffer is the jump this is here to avoid.
+        let lastEased = 0;
+        const stretchTo = eased => {
+            lastEased = eased;
+            const frame = window.get_frame_rect();
+            if (frame.width <= 0 || frame.height <= 0) return;
+            pinFrameCorner(window, windowActor);
+            windowActor.set_scale(
+                (sizeLeg.fromW + (sizeLeg.target.width - sizeLeg.fromW) * eased) / frame.width,
+                (sizeLeg.fromH + (sizeLeg.target.height - sizeLeg.fromH) * eased) / frame.height);
+        };
+        let allocId = sizeLeg ? windowActor.connect('notify::allocation', () => {
+            if (!windowActor.is_destroyed()) stretchTo(lastEased);
+        }) : 0;
+        const dropSize = () => {
+            sizeLeg = null;
+            if (allocId && !windowActor.is_destroyed()) windowActor.disconnect(allocId);
+            allocId = 0;
+            if (this._sizeLegs.get(id) === dropSize) this._sizeLegs.delete(id);
+        };
+        if (sizeLeg) this._sizeLegs.set(id, dropSize);
+
+        timeline.connect('stopped', (_tl, isFinished) => {
+            const sizeStillOurs = sizeLeg !== null;
+            dropSize();
+            if (!isFinished) return; // redirect in progress; new animation owns cleanup
+            if (this._translationTimelines.get(id) === timeline) this._translationTimelines.delete(id);
+            if (onComplete) onComplete(sizeStillOurs);
+        });
+
+        timeline.start();
+    }
+
+    _finishTranslationEase(window, windowActor, { firstPlacement, onComplete }) {
+        if (windowActor && !windowActor.is_destroyed())
+            windowActor.set_translation(0, 0, 0);
+        if (firstPlacement) {
+            WindowState.remove(window, 'pendingFirstPlacement');
+            WindowState.remove(window, 'entranceIntroduced');
+        }
+        this._animatingWindows.delete(window.get_id());
+        this._animatingTargets.delete(window.get_id());
+        this._checkAllAnimationsComplete();
+        WindowState.set(window, 'isMosaicResizing', false);
+        if (onComplete) onComplete();
+    }
+
+    // Translation ownership moves to a takeover ease (miniature, drag preview); a running
+    // timeline would keep writing it behind their back.
+    stopTranslationEase(windowId) {
+        this._stopTranslationTimeline(windowId);
+    }
+
+    _stopTranslationTimeline(windowId) {
+        const timeline = this._translationTimelines.get(windowId);
+        if (!timeline) return;
+        this._translationTimelines.delete(windowId);
+        timeline.stop();
+    }
+
+    // The house curve settles the slide long before 250ms, so a native fade would leave the
+    // window sitting in place while still translucent. Same curve, same clock.
+    _startEntranceOpacity(window, windowActor, duration) {
+        const id = window.get_id();
+        this._stopOpacityTimeline(id);
+        const startOpacity = windowActor.opacity;
+        const timeline = new Clutter.Timeline({ duration: Math.max(1, duration), actor: windowActor });
+        this._opacityTimelines.set(id, { timeline, actor: windowActor });
+
+        timeline.connect('new-frame', tl => {
+            if (windowActor.is_destroyed()) {
+                if (this._opacityTimelines.get(id)?.timeline === timeline)
+                    this._opacityTimelines.delete(id);
+                tl.stop();
+                return;
+            }
+            const eased = HOUSE_EASE(tl.get_progress());
+            windowActor.set_opacity(Math.round(startOpacity + (255 - startOpacity) * eased));
+        });
+
+        timeline.connect('stopped', (_tl, isFinished) => {
+            if (!isFinished) return; // a newer fade continues from the current value
+            if (this._opacityTimelines.get(id)?.timeline === timeline)
+                this._opacityTimelines.delete(id);
+            if (!windowActor.is_destroyed()) windowActor.set_opacity(255);
+        });
+
+        timeline.start();
+    }
+
+    _stopOpacityTimeline(windowId) {
+        const entry = this._opacityTimelines.get(windowId);
+        if (!entry) return;
+        this._opacityTimelines.delete(windowId);
+        entry.timeline.stop();
     }
 
     // Called from windowHandler.js's onWindowCreated once the actor is confirmed
     // mapped, safe to ease now that Clutter will no longer skip the transition outright.
     runDeferredEntrance(window) {
+        if (this._heldReTiling?.entrantId === window.get_id())
+            this._releaseHeldReTiling();
+
         const pending = this._pendingEntranceEases.get(window.get_id());
         if (!pending) return;
         this._pendingEntranceEases.delete(window.get_id());
@@ -425,32 +678,48 @@ export const AnimationsManager = GObject.registerClass({
         const previousMembershipChangeBounce = this._membershipChangeBounce;
         if (passHasEntrant) this._membershipChangeBounce = true;
 
+        const forcedIds = this._cancelHeldReTiling();
+        const pushDistance = passHasEntrant ? this._measurePushDistance(windowLayouts) : null;
+        const entrant = passHasEntrant ? this._findUnmappedEntrant(windowLayouts, miniLayouts) : null;
+        const hold = entrant ? { entrantId: entrant.get_id(), entries: [], timerId: null } : null;
+
         try {
-            this._animateReTilingPass(windowLayouts, draggedWindow, miniLayouts);
+            this._animateReTilingPass(windowLayouts, draggedWindow, miniLayouts, pushDistance, hold, forcedIds);
         } finally {
             this._membershipChangeBounce = previousMembershipChangeBounce;
         }
+
+        if (hold && hold.entries.length > 0) {
+            this._heldReTiling = hold;
+            // A client that never maps must not freeze the reflow; release the push without it.
+            hold.timerId = this._timeoutRegistry.add(constants.ENTRANT_HOLD_MS, () => {
+                if (this._heldReTiling === hold) this._releaseHeldReTiling();
+                return GLib.SOURCE_REMOVE;
+            }, 'animations_entrant_hold');
+        }
     }
 
-    _animateReTilingPass(windowLayouts, draggedWindow, miniLayouts) {
+    _animateReTilingPass(windowLayouts, draggedWindow, miniLayouts, pushDistance = null, hold = null, forcedIds = new Set()) {
         for (const { window, rect } of windowLayouts) {
             // Cleared by animateWindow once this placement actually finishes (not
             // here), since a single window-open burst can recurse through several
             // tileWorkspaceWindows passes, and each one needs to still see this
             // as a first placement, not just whichever pass happens to run first.
             const isFirstPlacement = WindowState.get(window, 'pendingFirstPlacement');
+            const introduced = isFirstPlacement && WindowState.get(window, 'entranceIntroduced');
 
             const currentRect = window.get_frame_rect();
 
-            const needsMove = Math.abs(currentRect.x - rect.x) > constants.ANIMATION_DIFF_THRESHOLD ||
-                             Math.abs(currentRect.y - rect.y) > constants.ANIMATION_DIFF_THRESHOLD ||
-                             Math.abs(currentRect.width - rect.width) > constants.ANIMATION_DIFF_THRESHOLD ||
-                             Math.abs(currentRect.height - rect.height) > constants.ANIMATION_DIFF_THRESHOLD;
+            const needsMove = this._rectMoved(currentRect, rect);
+
+            // A held pass already committed its frames; re-prime those windows even when the
+            // target matches, or their parked actors would never receive an ease.
+            const forced = forcedIds.has(window.get_id());
 
             // A first placement still needs to run through animateWindow even when
             // the raw spawn position happens to already match the target, since it
             // owns clearing the opacity=0 onWindowAdded left it at and the slide-in offset.
-            if (!needsMove && !isFirstPlacement) {
+            if (!needsMove && !isFirstPlacement && !forced) {
                 MosaicConstraints.commitRegion(window, rect);
                 continue;
             }
@@ -458,11 +727,109 @@ export const AnimationsManager = GObject.registerClass({
             // Include pending miniature siblings too: they're real neighbors for
             // direction purposes even though they're excluded from windowLayouts
             // (createMiniature owns their own animation, not this loop).
-            const slideInOffset = isFirstPlacement
-                ? this._computeSlideInOffset(window, rect, windowLayouts.concat(miniLayouts))
-                : null;
+            const { slideInOffset, ease } = this._planEntrance(
+                window, rect, windowLayouts, miniLayouts, pushDistance, isFirstPlacement, introduced);
 
-            this.animateWindow(window, rect, { draggedWindow, firstPlacement: isFirstPlacement, slideInOffset });
+            this.animateWindow(window, rect, {
+                draggedWindow,
+                firstPlacement: isFirstPlacement,
+                slideInOffset,
+                hold,
+                ease,
+            });
+        }
+    }
+
+    // An entrant that was never primed still sits on its spawn rect, so it needs
+    // a fresh slide start; one that already primed owns its visual position and
+    // must keep it when a later burst pass re-aims it.
+    _planEntrance(window, rect, windowLayouts, miniLayouts, pushDistance, isFirstPlacement, introduced) {
+        const slideInOffset = isFirstPlacement && !introduced
+            ? this._computeSlideInOffset(window, rect, windowLayouts.concat(miniLayouts), pushDistance)
+            : null;
+
+        // The entrant covers the same distance as the sibling it displaces, so it has to
+        // cover it at the same rate; on the house curve it outruns the push and paints
+        // over it. A re-aimed entrant is already inside the push and follows it.
+        const ease = introduced ? REFLOW_EASE : this._translationEase(isFirstPlacement, slideInOffset, pushDistance);
+
+        return { slideInOffset, ease };
+    }
+
+    _rectMoved(currentRect, rect) {
+        return Math.abs(currentRect.x - rect.x) > constants.ANIMATION_DIFF_THRESHOLD ||
+            Math.abs(currentRect.y - rect.y) > constants.ANIMATION_DIFF_THRESHOLD ||
+            Math.abs(currentRect.width - rect.width) > constants.ANIMATION_DIFF_THRESHOLD ||
+            Math.abs(currentRect.height - rect.height) > constants.ANIMATION_DIFF_THRESHOLD;
+    }
+
+    // The entrant must travel as far as the window it pushes, otherwise it starts inside the
+    // pushed window's old area and slides across it instead of pushing it. The before-position
+    // is the frame plus its parked translation (same pair _computeInitialTransform reads).
+    _measurePushDistance(windowLayouts) {
+        let x = 0;
+        let y = 0;
+        for (const { window, rect } of windowLayouts) {
+            const pending = WindowState.get(window, 'pendingFirstPlacement');
+            const introduced = WindowState.get(window, 'entranceIntroduced');
+            const actor = window.get_compositor_private();
+            // A never-primed entrant still sits on its spawn rect, and a primed one that
+            // hasn't mapped yet only has a parked translation: neither is a real position.
+            if (pending && (!introduced || !actor || actor.is_destroyed() || !actor.mapped)) {
+                continue;
+            }
+            const old = window.get_frame_rect();
+            const alive = actor && !actor.is_destroyed();
+            const tx = alive ? actor.translation_x : 0;
+            const ty = alive ? actor.translation_y : 0;
+            const dx = Math.abs(rect.x - (old.x + tx));
+            const dy = Math.abs(rect.y - (old.y + ty));
+            x = Math.max(x, dx);
+            y = Math.max(y, dy);
+        }
+        return { x, y };
+    }
+
+    _findUnmappedEntrant(windowLayouts, miniLayouts) {
+        for (const { window } of [...windowLayouts, ...miniLayouts]) {
+            if (!WindowState.get(window, 'pendingFirstPlacement')) continue;
+            const actor = window.get_compositor_private();
+            if (!actor || !actor.mapped) return window;
+        }
+        return null;
+    }
+
+    // A newer pass supersedes the parked one. Its windows keep their committed frames but are
+    // re-primed from the parked visual position, so they still end where the newest pass says.
+    _cancelHeldReTiling() {
+        const hold = this._heldReTiling;
+        if (!hold) return new Set();
+        this._heldReTiling = null;
+        if (hold.timerId !== null) this._timeoutRegistry.remove(hold.timerId);
+
+        const ids = new Set();
+        for (const { window } of hold.entries) {
+            const id = window.get_id();
+            ids.add(id);
+            this._animatingWindows.delete(id);
+            this._animatingTargets.delete(id);
+        }
+        return ids;
+    }
+
+    _releaseHeldReTiling() {
+        const hold = this._heldReTiling;
+        if (!hold) return;
+        this._heldReTiling = null;
+        if (hold.timerId !== null) this._timeoutRegistry.remove(hold.timerId);
+
+        for (const { window, windowActor, easeParams } of hold.entries) {
+            if (!windowActor || windowActor.is_destroyed()) continue;
+            if (easeParams.firstPlacement && !windowActor.mapped) {
+                this._pendingEntranceEases.set(window.get_id(), { windowActor, ...easeParams });
+                continue;
+            }
+            this._runEntranceEase(window, windowActor, easeParams);
         }
     }
 
@@ -476,12 +843,12 @@ export const AnimationsManager = GObject.registerClass({
     // side to slide from. By the time this runs, windowHandler.js's _hasSiblings
     // has already decided to suppress Mutter's native animation (skipNextEffect),
     // so there's no going back to it here even if we detected the enclosure.
-    _computeSlideInOffset(window, targetRect, windowLayouts) {
-        const OFFSET = constants.SLIDE_IN_OFFSET_PX;
+    _computeSlideInOffset(window, targetRect, windowLayouts, pushDistance = null) {
         const siblings = windowLayouts.filter(l => l.window.get_id() !== window.get_id());
 
         if (siblings.length === 0) {
             // Nothing to push against, so fall back to a workspace-switch cue, if any.
+            const OFFSET = constants.SLIDE_IN_OFFSET_PX;
             const ws = window.get_workspace();
             const prevWSIndex = WindowState.get(window, 'previousWorkspace');
             if (ws && prevWSIndex !== undefined && prevWSIndex !== ws.index())
@@ -501,10 +868,28 @@ export const AnimationsManager = GObject.registerClass({
         const winCenterY = targetRect.y + targetRect.height / 2;
         const deltaX = winCenterX - centerX;
         const deltaY = winCenterY - centerY;
+        const OFFSET = this._pushSlideOffset(deltaX, deltaY, pushDistance);
 
+        return this._slideDirection(deltaX, deltaY, OFFSET);
+    }
+
+    _pushSlideOffset(deltaX, deltaY, pushDistance) {
+        const axisDistance = Math.abs(deltaX) >= Math.abs(deltaY) ? pushDistance?.x : pushDistance?.y;
+        return Math.max(constants.SLIDE_IN_OFFSET_PX, Math.round(axisDistance ?? 0));
+    }
+
+    _slideDirection(deltaX, deltaY, offset) {
         return Math.abs(deltaX) >= Math.abs(deltaY)
-            ? { x: deltaX < 0 ? -OFFSET : OFFSET, y: 0 }
-            : { x: 0, y: deltaY < 0 ? -OFFSET : OFFSET };
+            ? { x: deltaX < 0 ? -offset : offset, y: 0 }
+            : { x: 0, y: deltaY < 0 ? -offset : offset };
+    }
+
+    // A sibling displacing on the entrant's slide axis is what the offset was sized against.
+    _translationEase(firstPlacement, slideInOffset, pushDistance) {
+        if (!firstPlacement) return REFLOW_EASE;
+        if (!slideInOffset || !pushDistance) return null;
+        const axis = slideInOffset.x !== 0 ? 'x' : 'y';
+        return pushDistance[axis] > 0 ? REFLOW_EASE : null;
     }
 
     // Where an in-flight ease is driving the window, so size-changed can tell the
@@ -518,12 +903,42 @@ export const AnimationsManager = GObject.registerClass({
         this._resizeFollowers.delete(windowId);
     }
 
+    // From a maximize or fullscreen on, Mutter owns the geometry and the shell's size-change effect
+    // owns the actor's scale; any size still aimed at the old slot squashes the window back into it.
+    // Must run before size-changed, where the shell sets its own scale on the frozen actor.
+    releaseSizeClaim(window) {
+        const id = window.get_id();
+        const pending = this._unstartedEaseParams(window);
+        const dropSize = this._sizeLegs.get(id);
+        if (!dropSize && !this._resizeFollowers.has(id) && pending?.skipScale !== false) return;
+
+        dropSize?.();
+        this._cancelResizeFollower(id);
+        if (pending) pending.skipScale = true;
+        const target = this._animatingTargets.get(id);
+        if (target) target.skipScale = true;
+
+        const actor = window.get_compositor_private();
+        if (!actor || actor.is_destroyed()) return;
+        actor.remove_transition('scale-x');
+        actor.remove_transition('scale-y');
+        actor.set_pivot_point(0, 0);
+        actor.set_scale(1, 1);
+        Logger.log(`[ANIM-DIAG] released size claim of ${id} to a maximize/fullscreen`);
+    }
+
+    _unstartedEaseParams(window) {
+        return this._pendingEntranceEases.get(window.get_id()) ??
+            this._heldReTiling?.entries.find(entry => entry.window === window)?.easeParams ?? null;
+    }
+
     _cancelAllResizeFollowers(opts) {
         for (const id of [...this._resizeFollowers.keys()])
             this._cancelResizeFollower(id, opts);
     }
 
     removeAnimatingWindow(windowId) {
+        this._stopTranslationTimeline(windowId);
         this._cancelResizeFollower(windowId);
         this._animatingTargets.delete(windowId);
         if (this._animatingWindows.delete(windowId)) {
@@ -549,6 +964,14 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     cleanup() {
+        this._cancelHeldReTiling();
+        for (const id of [...this._translationTimelines.keys()])
+            this._stopTranslationTimeline(id);
+        for (const { timeline, actor } of [...this._opacityTimelines.values()]) {
+            timeline.stop();
+            if (actor && !actor.is_destroyed()) actor.set_opacity(255);
+        }
+        this._opacityTimelines.clear();
         this._cancelAllResizeFollowers({ resetScale: true });
         this._animatingWindows.clear();
         this._animatingTargets.clear();

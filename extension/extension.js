@@ -82,6 +82,8 @@ export default class WindowMosaicExtension extends Extension {
         this._dndScheduleRestore = null;
         this._dndPendingWindowId = null;
 
+        this._sessionModeUpdatedId = 0;
+
         this._injectionManager = null;
 
         this._timeoutRegistry = null;
@@ -91,9 +93,9 @@ export default class WindowMosaicExtension extends Extension {
         this._mosaicDisabledByDefault = false;
     }
 
-    // Workspaces are created on demand, so the global toggle can't just stamp the
-    // ones that exist when it's flipped: whatever is born later has to inherit its
-    // decision. The map only holds per-workspace exceptions on top of that default.
+    // Workspaces are instantiated lazily, therefore the central toggle cannot simply annotate
+    // the entries that already exist when it flips: anything born afterward must adopt
+    // the outcome. The map retains individual workspace exceptions above that baseline.
     isMosaicEnabledForWorkspace(workspace) {
         if (!workspace) return true;
         const exception = this._disabledWorkspaceStates.get(workspace);
@@ -143,20 +145,35 @@ export default class WindowMosaicExtension extends Extension {
         });
     }
 
-    _updateIndicatorIcon() {
+    _removeIndicator() {
         if (this._mosaicIndicator) {
-            this._mosaicIndicator._updateIcon();
+            this._mosaicIndicator.destroy();
+            this._mosaicIndicator = null;
         }
     }
 
-    _tileWindowWorkspace(meta_window) {
-        if(!meta_window) return;
-        const workspace = meta_window.get_workspace();
-        if(!workspace) return;
-        this.tilingManager.tileWorkspaceWindows(workspace,
-            meta_window,
-            null,
-            false);
+    _syncIndicatorForSessionMode() {
+        // Quick Settings UI does not belong on the lock screen.
+        const inUserSession = Main.sessionMode.currentMode === 'user' ||
+            Main.sessionMode.parentMode === 'user';
+        if (!inUserSession) {
+            this._removeIndicator();
+            return;
+        }
+
+        if (!this._mosaicIndicator) {
+            this._mosaicIndicator = new MosaicIndicator(this);
+            Main.panel.statusArea.quickSettings.addExternalIndicator(this._mosaicIndicator);
+        }
+    }
+
+    _onSessionModeChanged() {
+        this._syncIndicatorForSessionMode();
+    }
+
+    _updateIndicatorIcon() {
+        if (this._mosaicIndicator)
+            this._mosaicIndicator._updateIcon();
     }
 
     _tileAllWorkspaces = () => {
@@ -222,8 +239,9 @@ export default class WindowMosaicExtension extends Extension {
         this._workspaceEventIds.push([workspace, eventIds]);
     };
 
-    // Drop bookkeeping for destroyed workspaces, since their signals die with
-    // the object, and disconnecting them on disable() would target a dead GObject.
+    // Remove bookkeeping for erased workspaces, as their signals terminate along with the object,
+    // and
+    // disassociating them during disable() would target a dead GObject.
     _workspaceRemovedSignal = () => {
         this._workspaceEventIds = this._workspaceEventIds.filter(([workspace]) => isWorkspaceAlive(workspace, this._workspaceManager));
     };
@@ -250,7 +268,7 @@ export default class WindowMosaicExtension extends Extension {
         this.swappingManager = new SwappingManager();
         this.drawingManager = new DrawingManager();
         this.animationsManager = new AnimationsManager();
-        this.mosaicRenderer = new MosaicRenderer();
+        this.mosaicRenderer = new MosaicRenderer(this.animationsManager);
         this.windowingManager = new WindowingManager();
 
         this.windowingManager.setEdgeTilingManager(this.edgeTilingManager);
@@ -300,8 +318,9 @@ export default class WindowMosaicExtension extends Extension {
 
         this._setupDndMiniatureRestore();
 
-        this._mosaicIndicator = new MosaicIndicator(this);
-        Main.panel.statusArea.quickSettings.addExternalIndicator(this._mosaicIndicator);
+        this._sessionModeUpdatedId = Main.sessionMode.connect('updated',
+            this._onSessionModeChanged.bind(this));
+        this._syncIndicatorForSessionMode();
 
         this._settingsOverrider = new SettingsOverrider();
 
@@ -672,8 +691,8 @@ export default class WindowMosaicExtension extends Extension {
         if (tgt && sc) {
             record.clone.set_pivot_point(0, 0);
             record.clone.set_scale(sc, sc);
-            record.clone.x = tgt.x - monitor.x - extL * sc;
-            record.clone.y = tgt.y - monitor.y - extT * sc;
+            record.clone.x = Math.round(tgt.x) - monitor.x - extL * sc;
+            record.clone.y = Math.round(tgt.y) - monitor.y - extT * sc;
         }
 
         // _createClone only ever sees the window actor, and the icon overlay is its
@@ -1158,6 +1177,7 @@ export default class WindowMosaicExtension extends Extension {
     // Phases run in the same order the old flat method did; teardown order is load-bearing
     // (e.g. the miniature listener comes off before restore, handlers destroy before refs null).
     disable() {
+        // unlock-dialog keeps the extension alive on the lock screen; this still runs on full disable.
         Logger.log('Disabling extension');
 
         if (this._timeoutRegistry) {
@@ -1221,9 +1241,11 @@ export default class WindowMosaicExtension extends Extension {
         if (this.drawingManager) this.drawingManager.destroy();
         if (this.animationsManager) this.animationsManager.destroy();
 
-        if (this._mosaicIndicator) {
-            this._mosaicIndicator.destroy();
-            this._mosaicIndicator = null;
+        this._removeIndicator();
+
+        if (this._sessionModeUpdatedId) {
+            Main.sessionMode.disconnect(this._sessionModeUpdatedId);
+            this._sessionModeUpdatedId = 0;
         }
 
         if (this._focusWindowChangedId) {

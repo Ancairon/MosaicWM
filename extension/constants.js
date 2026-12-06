@@ -4,18 +4,21 @@
 
 export const WINDOW_SPACING = 8;
 
-// Cap on distinct drag candidates kept after de-duplication so the live nearest search
-// stays cheap. A safety net that keeps the current layout, so it never drops a reachable one.
+// Limit on unique drag candidates retained after de-duplication, keeping the live nearest search
+// cheap. A safeguard retaining the current layout, so no reachable one is lost.
 export const MAX_DRAG_LAYOUTS = 48;
-// Wall-clock ceiling for composition generation at drag start; a last-resort guard
-// against pathological window counts.
+// Wall-clock limit for composition generation on drag start; a final guard against pathological
+// window counts.
 export const DRAG_LAYOUT_TIME_BUDGET_MS = 8;
-// Counted, not timed: a clock ceiling makes the same windows land in different layouts
-// depending on how busy the shell was. Sized so four windows always scan in full, both
-// orientations included (24 orders x 6 shapes).
+// Counted, not timed: a clock limit can land the same windows in different layouts according to
+// shell load. Sized so four windows always scan fully, both orientations included (24 orders x 6
+// shapes).
 export const LAYOUT_SEARCH_CANDIDATE_BUDGET = 192;
-// A Super+Arrow only counts as an action if it moves the focused window's center at
-// least this far in the pressed direction; below it the key is a no-op.
+// A mirrored layout replaces the search's pick when it keeps windows at least this much closer
+// on average; an exact tie leaves that pick alone.
+export const LAYOUT_REFLECTION_MIN_GAIN_PX = 1;
+// A Super+Arrow qualifies as an action only when it moves the focused window's center at least this
+// far in the pressed direction; below it the key is a no-op.
 export const KEYBOARD_RECOMPOSE_MIN_DISPLACEMENT_PX = 20;
 // Predefined size steps for Super+WASD cycling (fractions of usable tiling dimension).
 // Steps below the window minimum size are silently skipped at runtime.
@@ -39,8 +42,8 @@ export const TileZone = Object.freeze({
     FULLSCREEN: 7
 });
 
-// Zones that have no side or half (NONE, FULLSCREEN) are absent on purpose; a
-// lookup miss reads as undefined and never matches a real side.
+// Zones lacking a side or half (NONE, FULLSCREEN) are omitted deliberately; a lookup miss yields
+// undefined and never matches a real side.
 export const ZONE_SIDE = Object.freeze({
     [TileZone.LEFT_FULL]: 'left',
     [TileZone.TOP_LEFT]: 'left',
@@ -57,13 +60,13 @@ export const ZONE_HALF = Object.freeze({
     [TileZone.BOTTOM_RIGHT]: 'bottom'
 });
 
-// Inverse of ZONE_SIDE/ZONE_HALF: what each side can offer.
+// Reverse of ZONE_SIDE/ZONE_HALF: what each side can provide.
 export const SIDE_ZONES = Object.freeze({
     left: { full: TileZone.LEFT_FULL, top: TileZone.TOP_LEFT, bottom: TileZone.BOTTOM_LEFT },
     right: { full: TileZone.RIGHT_FULL, top: TileZone.TOP_RIGHT, bottom: TileZone.BOTTOM_RIGHT }
 });
 
-// The quarter sharing a side with this one, i.e. the one stacked against it.
+// The quarter sharing a side with this one, i.e. the one adjoining it.
 export const ZONE_VERTICAL_PAIR = Object.freeze({
     [TileZone.TOP_LEFT]: TileZone.BOTTOM_LEFT,
     [TileZone.BOTTOM_LEFT]: TileZone.TOP_LEFT,
@@ -73,7 +76,19 @@ export const ZONE_VERTICAL_PAIR = Object.freeze({
 
 export const STARTUP_TILE_DELAY_MS = 300;
 
+// Fallback size estimate for a born-maximized arrival with no recorded size.
+export const BORN_SACRED_SIZE_RATIO = 0.8;
+
 export const ANIMATION_DURATION_MS = 250;
+
+// 'house' drives translation with HOUSE_CURVE on a Clutter.Timeline; 'clutter' keeps the
+// built-in modes.
+export const ANIMATION_EASING = 'house';
+// House entrance curve (decel preset): fast start, no overshoot, quick settle.
+export const HOUSE_CURVE = Object.freeze({ x1: 0.16, y1: 1, x2: 0.3, y2: 1 });
+// A window already on screen must visibly travel from its old slot to the new one;
+// the house curve fronts almost the whole move into the first frames and reads as a jump.
+export const REFLOW_CURVE = Object.freeze({ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1 });
 
 export const MIN_WINDOW_WIDTH = 400;
 export const MIN_WINDOW_HEIGHT = 100;
@@ -88,6 +103,9 @@ export const DEBOUNCE_DELAY_MS = 500;
 export const RETILE_DELAY_MS = 100;
 export const GEOMETRY_CHECK_DELAY_MS = 10;
 export const SAFETY_TIMEOUT_BUFFER_MS = 100;
+// A move mark only has to outlive the window-added emission; capping it keeps a
+// stale mark from reclassifying a later user drop.
+export const WORKSPACE_MOVE_MARK_TTL_MS = 1000;
 export const EDGE_TILE_RESTORE_DELAY_MS = 300;  // Delay to prevent false overflow during edge tile restoration
 export const GEOMETRY_WAIT_MAX_ATTEMPTS = 100;   // Max attempts to wait for window geometry (100 * 10ms = 1s)
 export const REVERSE_RESIZE_PROTECTION_MS = 1000; // Protection window after a resize, unmaximize or overflow settles
@@ -100,27 +118,30 @@ export const RESIZE_CLAMP_VERIFY_DELAY_MS = 400; // Quiet time after a deferred 
 export const RESIZE_CLAMP_MAX_WAIT_MS = 3000; // A frame that hasn't moved at all by now is a client ignoring the resize, not a slow one
 export const PIN_OVERFLOW_GRACE_MS = 300; // Overflow must survive this long before a pinned shape is dropped for good
 export const ISRESIZING_FLAG_RESET_MS = 2;
-// New windows fire both window-created and window-added, which would otherwise
-// evaluate them twice. Skip a re-enqueue if we just evaluated this window.
+// New windows emit both window-created and window-added, otherwise evaluating them twice. Skip a
+// re-enqueue if this window was just evaluated.
 export const DUPLICATE_EVALUATION_WINDOW_MS = 300;
+export const FOCUS_VERDICT_MAX_WAIT_MS = 400;
 // Wait this long after a maximize before retiling siblings around it, so a quick
 // maximize/unmaximize toggle never even triggers a retile.
 export const SACRED_ENTER_DEBOUNCE_MS = 200;
 
 export const ANIMATION_DIFF_THRESHOLD = 10;
 
-// Slack for recognizing a committed size as the ease's own echo; beyond it, the
-// size is one the client picked for itself.
+// Leeway for seeing a committed size as the ease's own echo; past it, the client picked the size
+// itself.
 export const EASE_TARGET_TOLERANCE_PX = 2;
-// A sibling gets a commit per tick during a manual resize, so the ack that lands can be a few behind.
+// A sibling gets one commit per tick during a manual resize, so the landing ack can trail by a few.
 export const REQUESTED_SIZE_HISTORY = 4;
 
-// Fallback when get_min_size() has no hint
+// Fallback for when get_min_size() has no hint
 export const SMART_RESIZE_MIN_WINDOW_WIDTH = 100;
 export const SMART_RESIZE_MIN_WINDOW_HEIGHT = 100;
 
 export const SLIDE_IN_OFFSET_PX = 100;
 export const SLIDE_IN_DURATION_MS = 300;
+// An unmapped entrant holds the reflow so its slide and the push it causes start together.
+export const ENTRANT_HOLD_MS = 250;
 export const SLIDE_IN_FAILSAFE_MS = 1000;     // Re-check interval if a window's entrance never gets claimed
 export const QUEUE_PROCESS_DELAY_MS = 100;   // Delay between processing window opening queue items (Mutter settling)
 
@@ -129,13 +150,20 @@ export const MINIATURE_MAX_SCALE = 0.9;  // Scale above which a thumbnail is bar
 // With 2 the least recent window moves three times as fast along its axis as the most recent,
 // so it's the first to cross into a thumbnail.
 export const ALLOCATOR_MRU_RATE_SLOPE = 2;
-// Dead band between becoming a thumbnail and coming back; without it a window parked on the
-// threshold flips on every few px of rounding.
+// Buffer zone between becoming a thumbnail and returning; without it a window parked at the
+// threshold toggles every few px of rounding.
 export const MINIATURE_RESTORE_HYSTERESIS_PX = 24;
 export const ALLOCATOR_RESIZE_THROTTLE_MS = 100;  // A live resize keeps the last allocation this long while it still fits
 // The size allocator bisects its scale; a few px of slack left on the table is imperceptible,
 // so this trades exact-pixel convergence for fewer _tile() probes.
 export const FIT_SCALE_SEARCH_TOLERANCE_PX = 8;
+// A restore at fitting-edge sizes leaves one or two arrangements, rarely the one that keeps
+// windows where they were; this much off every thumbnail opens enough of them up.
+export const RESTORE_THUMBNAIL_SHRINK_CAP_PX = 16;
+export const RESTORE_THUMBNAIL_SHRINK_STEP_PX = 4;
+// Below this much less movement, a shrink costs more than it buys: the thumbnails visibly lose
+// size for a layout that looks the same.
+export const RESTORE_SHRINK_MIN_GAIN_PX = 50;
 export const MINIATURE_ICON_SIZE_PX = 64;     // Same size the Overview uses, so the icon can hand off without resizing
 export const MINIATURE_ICON_FADE_START = 0.5;  // Point in the icon's flight where it starts fading in; a fraction since an interrupted restore shortens the flight
 export const MINIATURE_ICON_FADE_OUT_MS = 90;  // Window is growing back underneath, so the icon has to clear out fast
