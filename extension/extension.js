@@ -929,7 +929,13 @@ export default class WindowMosaicExtension extends Extension {
 
         const minSize = this.tilingManager.getWindowMinimumSize(window);
         const frame = window.get_frame_rect();
-        const geometry = this._computeKeyboardResizeGeometry(edge, frame, workArea, minSize);
+        // Match the gap the window's owner keeps at the screen edges: edge tiles keep half a
+        // spacing, the mosaic packs a full spacing in (packingArea in tiling.js). A larger
+        // keyboard target would be shrunk straight back by the next retile.
+        const edgeGap = this.edgeTilingManager.isEdgeTiled(window)
+            ? constants.WINDOW_SPACING / 2
+            : constants.WINDOW_SPACING;
+        const geometry = this._computeKeyboardResizeGeometry(edge, frame, workArea, minSize, edgeGap);
         if (!geometry) return null;
 
         return { window, frame, ...geometry };
@@ -991,24 +997,25 @@ export default class WindowMosaicExtension extends Extension {
         return this.edgeTilingManager.calculateRemainingSpace(workspace, monitor);
     }
 
-    // Cycles the requested edge through the RESIZE_CYCLE_FRACTIONS presets, wrapping at
+    // Steps the requested edge through the RESIZE_CYCLE_FRACTIONS presets, stopping at
     // both ends, and keeps the window centered on its current position along that axis.
-    _computeKeyboardResizeGeometry(edge, frame, workArea, minSize) {
-        const clampMargin = constants.WINDOW_SPACING / 2;
+    _computeKeyboardResizeGeometry(edge, frame, workArea, minSize, edgeGap) {
+        const clampMargin = edgeGap;
+        // Slack for treating the current size as already on a preset.
+        const stepTolerance = constants.WINDOW_SPACING / 2;
         const getCycleSteps = (dimension, minimum) => {
-            const usableDimension = Math.max(0, dimension - constants.WINDOW_SPACING);
+            const usableDimension = Math.max(0, dimension - 2 * edgeGap);
             return constants.RESIZE_CYCLE_FRACTIONS
                 .map(fraction => Math.round(fraction * usableDimension))
                 .filter(size => size >= minimum);
         };
-        const getWrappedStep = (steps, currentSize, direction) => {
-            if (steps.length === 0)
-                return undefined;
-
+        // No wrap-around: jumping from full size straight to the smallest preset (or back)
+        // felt erratic, so the ends are hard limits and the key becomes a no-op there.
+        const getNextStep = (steps, currentSize, direction) => {
             if (direction > 0)
-                return steps.find(size => size > currentSize + clampMargin) ?? steps[0];
+                return steps.find(size => size > currentSize + stepTolerance);
 
-            return [...steps].reverse().find(size => size < currentSize - clampMargin) ?? steps.at(-1);
+            return steps.findLast(size => size < currentSize - stepTolerance);
         };
 
         let nextX = frame.x;
@@ -1019,7 +1026,7 @@ export default class WindowMosaicExtension extends Extension {
         switch (edge) {
             case 'left': {
                 const steps = getCycleSteps(workArea.width, minSize.width);
-                const newWidth = getWrappedStep(steps, frame.width, -1);
+                const newWidth = getNextStep(steps, frame.width, -1);
                 if (newWidth === undefined) return null;
                 const centerX = frame.x + frame.width / 2;
                 nextX = Math.round(Math.max(workArea.x + clampMargin,
@@ -1029,7 +1036,7 @@ export default class WindowMosaicExtension extends Extension {
             }
             case 'right': {
                 const steps = getCycleSteps(workArea.width, minSize.width);
-                const newWidth = getWrappedStep(steps, frame.width, 1);
+                const newWidth = getNextStep(steps, frame.width, 1);
                 if (newWidth === undefined) return null;
                 const centerX = frame.x + frame.width / 2;
                 nextX = Math.round(Math.max(workArea.x + clampMargin,
@@ -1039,7 +1046,7 @@ export default class WindowMosaicExtension extends Extension {
             }
             case 'top': {
                 const steps = getCycleSteps(workArea.height, minSize.height);
-                const newHeight = getWrappedStep(steps, frame.height, 1);
+                const newHeight = getNextStep(steps, frame.height, 1);
                 if (newHeight === undefined) return null;
                 const centerY = frame.y + frame.height / 2;
                 nextY = Math.round(Math.max(workArea.y + clampMargin,
@@ -1049,7 +1056,7 @@ export default class WindowMosaicExtension extends Extension {
             }
             case 'bottom': {
                 const steps = getCycleSteps(workArea.height, minSize.height);
-                const newHeight = getWrappedStep(steps, frame.height, -1);
+                const newHeight = getNextStep(steps, frame.height, -1);
                 if (newHeight === undefined) return null;
                 const centerY = frame.y + frame.height / 2;
                 nextY = Math.round(Math.max(workArea.y + clampMargin,
