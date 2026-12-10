@@ -14,6 +14,7 @@ import * as WindowState from './windowState.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { rectOf } from './mosaicTileGroup.js';
+import { insetFromScreenEdges } from './screenEdges.js';
 import {
     IS_MINIATURE,
     MINIATURE_ANIM_KIND,
@@ -89,10 +90,9 @@ function clampToWorkArea(x, y, width, height, bounds) {
 }
 
 // Only _tile, computeDragLayouts and _mosaicWindowsAndArea apply this, so hand them the raw area
-// or the wall gap doubles.
+// or the wall gap doubles. A side against a panel keeps no gap: the panel already separates it.
 function packingArea(area) {
-    const gap = constants.WINDOW_SPACING;
-    return { x: area.x + gap, y: area.y + gap, width: area.width - 2 * gap, height: area.height - 2 * gap };
+    return insetFromScreenEdges(area, constants.WINDOW_SPACING);
 }
 
 // Only what the allocation reads and the apply never writes back: frames and targets move as the

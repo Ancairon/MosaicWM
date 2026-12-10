@@ -15,8 +15,26 @@ import { MosaicConstraints } from './mosaicConstraint.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
 import { splitAlongAxis } from './mosaicTileGroup.js';
 import { monotonicNow } from './timing.js';
+import { insetFromScreenEdges } from './screenEdges.js';
+import { isWindowAlive } from './liveness.js';
 
 import GObject from 'gi://GObject';
+
+// Maximized tiles are left to Mutter, which refits those itself on a work-area change.
+function isRefittable(state) {
+    return !!state && state.zone !== TileZone.NONE && state.zone !== TileZone.FULLSCREEN;
+}
+
+// One axis of a tile: an end that sat on the old outer bound moves to the new one; an inner end
+// (a split) stays put.
+function refitSpan(start, size, oldStart, oldSize, newStart, newSize) {
+    const near = (a, b) => Math.abs(a - b) <= 2;
+    const end = start + size;
+    return [
+        near(start, oldStart) ? newStart : start,
+        near(end, oldStart + oldSize) ? newStart + newSize : end,
+    ];
+}
 
 export const EdgeTilingManager = GObject.registerClass({
     GTypeName: 'MosaicEdgeTilingManager',
@@ -167,17 +185,43 @@ export const EdgeTilingManager = GObject.registerClass({
         return existing ? existing.get_frame_rect().width : null;
     }
 
-    // Usable edge-tile region: workArea shrunk by a half-spacing margin on each outer
-    // edge, so edge-tiled windows never sit flush against the screen border.
+    // Usable edge-tile region: workArea shrunk by a half-spacing margin on each outer edge, so
+    // edge-tiled windows never sit flush against the screen border. Panel sides get none.
     _getEdgeTileBounds(workArea) {
-        const gap = constants.WINDOW_SPACING / 2;
-        return {
-            gap,
-            x: workArea.x + gap,
-            y: workArea.y + gap,
-            width: Math.max(0, workArea.width - constants.WINDOW_SPACING),
-            height: Math.max(0, workArea.height - constants.WINDOW_SPACING),
-        };
+        return insetFromScreenEdges(workArea, constants.WINDOW_SPACING / 2);
+    }
+
+    // Usable edge-tile bounds each edge tile was laid out in, taken before a gap or work-area change.
+    snapshotTileBounds() {
+        const snapshot = new Map();
+        const workspaceManager = global.workspace_manager;
+        for (let i = 0; i < workspaceManager.get_n_workspaces(); i++) {
+            const workspace = workspaceManager.get_workspace_by_index(i);
+            if (!workspace) continue;
+            for (const window of workspace.list_windows()) {
+                if (!isRefittable(this.getWindowState(window))) continue;
+                const workArea = workspace.get_work_area_for_monitor(window.get_monitor());
+                snapshot.set(window, this._getEdgeTileBounds(workArea));
+            }
+        }
+        return snapshot;
+    }
+
+    // Moves only the edges that sat on the old outer bounds; the splits between tiles and against
+    // the mosaic stay where the user left them.
+    refitTiles(snapshot) {
+        for (const [window, old] of snapshot) {
+            const workspace = isWindowAlive(window) ? window.get_workspace() : null;
+            if (!workspace || !isRefittable(this.getWindowState(window))) continue;
+
+            const next = this._getEdgeTileBounds(workspace.get_work_area_for_monitor(window.get_monitor()));
+            const f = window.get_frame_rect();
+            const [left, right] = refitSpan(f.x, f.width, old.x, old.width, next.x, next.width);
+            const [top, bottom] = refitSpan(f.y, f.height, old.y, old.height, next.y, next.height);
+            if (left === f.x && top === f.y && right === f.x + f.width && bottom === f.y + f.height) continue;
+
+            this._placeTiledWindow(window, { x: left, y: top, width: right - left, height: bottom - top });
+        }
     }
 
     getZoneRect(zone, workArea, windowToTile = null) {

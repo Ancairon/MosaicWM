@@ -23,6 +23,7 @@ import { SettingsOverrider } from './settingsOverrider.js';
 import { EdgeTilingManager } from './edgeTiling.js';
 import { TilingManager } from './tiling.js';
 import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
+import { insetFromScreenEdges } from './screenEdges.js';
 import { ReorderingManager } from './reordering.js';
 import { SwappingManager } from './swapping.js';
 import { DrawingManager } from './drawing.js';
@@ -38,6 +39,7 @@ import { MiniatureManager } from './miniature.js';
 import * as WindowState from './windowState.js';
 import { IS_MINIATURE, MINIATURE_SCALE, MINIATURE_EXT_LEFT, MINIATURE_EXT_TOP, MINIATURE_TARGET_POS, MINIATURE_OVERLAY } from './windowState.js';
 import { MosaicIndicator } from './quickSettings.js';
+import { EdgeStruts } from './edgeStruts.js';
 
 export default class WindowMosaicExtension extends Extension {
     constructor(metadata) {
@@ -171,6 +173,112 @@ export default class WindowMosaicExtension extends Extension {
         this._syncIndicatorForSessionMode();
     }
 
+    _setupSettings() {
+        this._settings = this.getSettings('org.gnome.shell.extensions.mosaic-wm');
+        Logger.setDebug(this._settings.get_boolean('debug-logging'));
+        constants.setWindowSpacing(this._settings.get_int('window-gap'));
+        this._mosaicDisabledByDefault = !this._settings.get_boolean('mosaic-enabled');
+
+        this._edgeStruts = new EdgeStruts();
+        this._edgeStruts.setThickness(this._reservedEdgeThickness());
+
+        this._settingsChangedIds = [
+            this._settings.connect('changed::debug-logging',
+                () => Logger.setDebug(this._settings.get_boolean('debug-logging'))),
+            this._settings.connect('changed::window-gap', () => this._onGapSettingsChanged()),
+            this._settings.connect('changed::maximized-gaps', () => this._onGapSettingsChanged()),
+            this._settings.connect('changed::mosaic-enabled', () => this._onMosaicEnabledChanged()),
+        ];
+    }
+
+    _teardownSettings() {
+        for (const id of this._settingsChangedIds ?? [])
+            this._settings.disconnect(id);
+        this._settingsChangedIds = null;
+        this._cancelWorkAreaWait();
+        this._pendingGapSnapshot = null;
+        this._edgeStruts?.destroy();
+        this._edgeStruts = null;
+        this._settings = null;
+        constants.setWindowSpacing(8);
+        Logger.setDebug(false);
+    }
+
+    _reservedEdgeThickness() {
+        return this._settings.get_boolean('maximized-gaps') ? constants.WINDOW_SPACING / 2 : 0;
+    }
+
+    _onGapSettingsChanged() {
+        // Back-to-back changes keep the first snapshot: tiles still sit on the bounds it recorded
+        // until the pending relayout runs.
+        this._pendingGapSnapshot ??= this.edgeTilingManager.snapshotTileBounds();
+        constants.setWindowSpacing(this._settings.get_int('window-gap'));
+        const strutsChanged = this._edgeStruts.setThickness(this._reservedEdgeThickness());
+
+        const relayout = () => {
+            const snapshot = this._pendingGapSnapshot;
+            this._pendingGapSnapshot = null;
+            if (snapshot) this.edgeTilingManager.refitTiles(snapshot);
+            this._tileAllWorkspaces();
+        };
+        if (strutsChanged) this._awaitWorkAreas(relayout);
+        else if (!this._workAreaWaitId) relayout();
+    }
+
+    // The shell applies new struts on a later; laying out before Mutter recomputes the work area
+    // would use the old one. The timeout covers a change every side's panel already outweighs.
+    _awaitWorkAreas(callback) {
+        this._cancelWorkAreaWait();
+        const run = () => {
+            this._cancelWorkAreaWait();
+            callback();
+            return GLib.SOURCE_REMOVE;
+        };
+        this._workAreaWaitId = global.display.connect('workareas-changed', run);
+        this._workAreaFallback = this._timeoutRegistry.add(500, run, 'workAreaFallback');
+    }
+
+    _cancelWorkAreaWait() {
+        if (this._workAreaWaitId) {
+            global.display.disconnect(this._workAreaWaitId);
+            this._workAreaWaitId = 0;
+        }
+        if (this._workAreaFallback) {
+            this._timeoutRegistry?.remove(this._workAreaFallback);
+            this._workAreaFallback = null;
+        }
+    }
+
+    _onMosaicEnabledChanged() {
+        const enabled = this._settings.get_boolean('mosaic-enabled');
+        if (enabled !== !this._mosaicDisabledByDefault)
+            this.setMosaicEnabledGlobally(enabled);
+    }
+
+    // Always applies, even when the stored value already matches: the Quick Settings toggle can
+    // read off while the setting is on, once every workspace was switched off on its own.
+    setMosaicEnabledGlobally(enabled) {
+        Logger.log(`Global Mosaic ${enabled ? 'ON' : 'OFF'}`);
+
+        // Applies in advance to workspaces not yet created. Per-workspace exceptions are
+        // dropped because a global switch outranks any individual choice.
+        this._mosaicDisabledByDefault = !enabled;
+        const nWorkspaces = this._workspaceManager.get_n_workspaces();
+        for (let i = 0; i < nWorkspaces; i++) {
+            const workspace = this._workspaceManager.get_workspace_by_index(i);
+            if (!workspace) continue;
+            this._disabledWorkspaceStates.delete(workspace);
+            if (!enabled) this.disableWorkspaceMosaic(workspace);
+        }
+        if (enabled) this._tileAllWorkspaces();
+
+        this._mosaicIndicator?.syncGlobalToggle(enabled);
+        this._updateIndicatorIcon();
+
+        if (this._settings.get_boolean('mosaic-enabled') !== enabled)
+            this._settings.set_boolean('mosaic-enabled', enabled);
+    }
+
     _updateIndicatorIcon() {
         if (this._mosaicIndicator)
             this._mosaicIndicator._updateIcon();
@@ -254,6 +362,7 @@ export default class WindowMosaicExtension extends Extension {
         this._timeoutRegistry = new TimeoutRegistry();
         this._pendingOverviewHiddenCallbacks = [];
         this._workspaceManager = global.workspace_manager;
+        this._setupSettings();
 
         // SettingsOverrider already handles a stale override from a previous
         // crash (it restores the schema default when the current value equals
@@ -930,12 +1039,14 @@ export default class WindowMosaicExtension extends Extension {
         const minSize = this.tilingManager.getWindowMinimumSize(window);
         const frame = window.get_frame_rect();
         // Match the gap the window's owner keeps at the screen edges: edge tiles keep half a
-        // spacing, the mosaic packs a full spacing in (packingArea in tiling.js). A larger
-        // keyboard target would be shrunk straight back by the next retile.
+        // spacing, the mosaic packs a full spacing in (packingArea in tiling.js), and neither
+        // keeps one against a panel. A larger keyboard target would be shrunk straight back by
+        // the next retile.
         const edgeGap = this.edgeTilingManager.isEdgeTiled(window)
             ? constants.WINDOW_SPACING / 2
             : constants.WINDOW_SPACING;
-        const geometry = this._computeKeyboardResizeGeometry(edge, frame, workArea, minSize, edgeGap);
+        const usable = insetFromScreenEdges(workArea, edgeGap);
+        const geometry = this._computeKeyboardResizeGeometry(edge, frame, usable, minSize);
         if (!geometry) return null;
 
         return { window, frame, ...geometry };
@@ -999,14 +1110,13 @@ export default class WindowMosaicExtension extends Extension {
 
     // Steps the requested edge through the RESIZE_CYCLE_FRACTIONS presets, stopping at
     // both ends, and keeps the window centered on its current position along that axis.
-    _computeKeyboardResizeGeometry(edge, frame, workArea, minSize, edgeGap) {
-        const clampMargin = edgeGap;
+    // `usable` is the work area with the owner's screen-edge gaps already taken off.
+    _computeKeyboardResizeGeometry(edge, frame, usable, minSize) {
         // Slack for treating the current size as already on a preset.
         const stepTolerance = constants.WINDOW_SPACING / 2;
         const getCycleSteps = (dimension, minimum) => {
-            const usableDimension = Math.max(0, dimension - 2 * edgeGap);
             return constants.RESIZE_CYCLE_FRACTIONS
-                .map(fraction => Math.round(fraction * usableDimension))
+                .map(fraction => Math.round(fraction * dimension))
                 .filter(size => size >= minimum);
         };
         // No wrap-around: jumping from full size straight to the smallest preset (or back)
@@ -1025,42 +1135,42 @@ export default class WindowMosaicExtension extends Extension {
 
         switch (edge) {
             case 'left': {
-                const steps = getCycleSteps(workArea.width, minSize.width);
+                const steps = getCycleSteps(usable.width, minSize.width);
                 const newWidth = getNextStep(steps, frame.width, -1);
                 if (newWidth === undefined) return null;
                 const centerX = frame.x + frame.width / 2;
-                nextX = Math.round(Math.max(workArea.x + clampMargin,
-                    Math.min(workArea.x + workArea.width - clampMargin - newWidth, centerX - newWidth / 2)));
+                nextX = Math.round(Math.max(usable.x,
+                    Math.min(usable.x + usable.width - newWidth, centerX - newWidth / 2)));
                 nextWidth = newWidth;
                 break;
             }
             case 'right': {
-                const steps = getCycleSteps(workArea.width, minSize.width);
+                const steps = getCycleSteps(usable.width, minSize.width);
                 const newWidth = getNextStep(steps, frame.width, 1);
                 if (newWidth === undefined) return null;
                 const centerX = frame.x + frame.width / 2;
-                nextX = Math.round(Math.max(workArea.x + clampMargin,
-                    Math.min(workArea.x + workArea.width - clampMargin - newWidth, centerX - newWidth / 2)));
+                nextX = Math.round(Math.max(usable.x,
+                    Math.min(usable.x + usable.width - newWidth, centerX - newWidth / 2)));
                 nextWidth = newWidth;
                 break;
             }
             case 'top': {
-                const steps = getCycleSteps(workArea.height, minSize.height);
+                const steps = getCycleSteps(usable.height, minSize.height);
                 const newHeight = getNextStep(steps, frame.height, 1);
                 if (newHeight === undefined) return null;
                 const centerY = frame.y + frame.height / 2;
-                nextY = Math.round(Math.max(workArea.y + clampMargin,
-                    Math.min(workArea.y + workArea.height - clampMargin - newHeight, centerY - newHeight / 2)));
+                nextY = Math.round(Math.max(usable.y,
+                    Math.min(usable.y + usable.height - newHeight, centerY - newHeight / 2)));
                 nextHeight = newHeight;
                 break;
             }
             case 'bottom': {
-                const steps = getCycleSteps(workArea.height, minSize.height);
+                const steps = getCycleSteps(usable.height, minSize.height);
                 const newHeight = getNextStep(steps, frame.height, -1);
                 if (newHeight === undefined) return null;
                 const centerY = frame.y + frame.height / 2;
-                nextY = Math.round(Math.max(workArea.y + clampMargin,
-                    Math.min(workArea.y + workArea.height - clampMargin - newHeight, centerY - newHeight / 2)));
+                nextY = Math.round(Math.max(usable.y,
+                    Math.min(usable.y + usable.height - newHeight, centerY - newHeight / 2)));
                 nextHeight = newHeight;
                 break;
             }
@@ -1193,6 +1303,7 @@ export default class WindowMosaicExtension extends Extension {
 
         Logger.info('Disabling Mosaic layout manager.');
 
+        this._teardownSettings();
         this._teardownOverrides();
         this._removeKeybindings();
         this._teardownEarlyManagers();

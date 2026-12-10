@@ -1,10 +1,14 @@
 // Copyright 2025-2026 Cleo Menezes Jr.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-const DEBUG = true;
+let debugEnabled = false;
+
+export function setDebug(enabled) {
+    debugEnabled = enabled;
+}
 
 export function log(...args) {
-    if (DEBUG) {
+    if (debugEnabled) {
         console.log('[MOSAIC WM]', ...args);
     }
 }

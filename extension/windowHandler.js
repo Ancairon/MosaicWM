@@ -18,6 +18,7 @@ import { moveWindowToWorkspace, consumeExpectedMove } from './workspaceMove.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { isWindowAlive } from './liveness.js';
+import { insetFromScreenEdges } from './screenEdges.js';
 import { afterWorkspaceSwitch, afterAnimations, afterWindowClose, monotonicNow } from './timing.js';
 
 export const WindowHandler = GObject.registerClass({
@@ -989,10 +990,10 @@ export const WindowHandler = GObject.registerClass({
     }
 
     _dndRestoreSolo(win, workspace, monitor, preferredSize) {
-        const wa = workspace.get_work_area_for_monitor(monitor);
+        const usable = insetFromScreenEdges(workspace.get_work_area_for_monitor(monitor), constants.WINDOW_SPACING);
         const currentRect = win.get_frame_rect();
-        const targetW = Math.min(preferredSize.width, wa.width - constants.WINDOW_SPACING * 2);
-        const targetH = Math.min(preferredSize.height, wa.height - constants.WINDOW_SPACING * 2);
+        const targetW = Math.min(preferredSize.width, usable.width);
+        const targetH = Math.min(preferredSize.height, usable.height);
         Logger.log(`DnD Solo: Fully restoring window to ${targetW}x${targetH}`);
         MosaicConstraints.commitRegion(win, { x: currentRect.x, y: currentRect.y, width: targetW, height: targetH }, true);
     }

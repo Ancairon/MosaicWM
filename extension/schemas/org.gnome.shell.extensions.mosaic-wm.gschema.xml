@@ -1,6 +1,27 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="org.gnome.shell.extensions.mosaic-wm" path="/org/gnome/shell/extensions/mosaic-wm/">
+    <key name="mosaic-enabled" type="b">
+      <default>true</default>
+      <summary>Tile windows with Mosaic</summary>
+      <description>Global Mosaic switch, mirrored by the Quick Settings toggle. Per-workspace switches are not stored and reset to this value on login.</description>
+    </key>
+    <key name="window-gap" type="i">
+      <range min="0" max="32"/>
+      <default>8</default>
+      <summary>Window gap</summary>
+      <description>Space in pixels between mosaic windows and from mosaic windows to the screen edge. Edge-tiled and maximized windows keep half of it from the screen edge. Odd values are rounded up to the next even number.</description>
+    </key>
+    <key name="maximized-gaps" type="b">
+      <default>true</default>
+      <summary>Gaps around maximized windows</summary>
+      <description>Reserve half the window gap along every screen edge, so maximized windows keep a gap. Sides already reserved by a panel or dock get none. This shrinks the usable screen area for all windows.</description>
+    </key>
+    <key name="debug-logging" type="b">
+      <default>false</default>
+      <summary>Debug logging</summary>
+      <description>Write detailed Mosaic diagnostics to the system journal</description>
+    </key>
     <key name="tile-left" type="as">
       <default>[]</default>
       <summary>Tile window to left</summary>

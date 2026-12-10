@@ -32,21 +32,22 @@ The principle behind both: you shouldn't have to think about window management. 
 - Automatic mosaic layout using a radial packing algorithm
 - Miniature thumbnails when a workspace runs out of room, in most-recently-used order; click one to restore it
 - Overflow to another workspace for windows that cannot shrink any further
-- Edge tiling to halves and quarters by dragging to a screen edge, with consistent half-spacing screen margins and the remaining windows adapting to what is left
+- Edge tiling to halves and quarters by dragging to a screen edge, with consistent half-spacing screen margins (none against a panel or fixed dock) and the remaining windows adapting to what is left
 - Window swapping by dragging one window onto another
 - Move the focused window around the mosaic grid with `Super+Left/Right` and `Super+Alt+Up/Down`
 - Walk the focused window through its tiling stack with `Super+Up/Down`: trade places with a quarter partner, maximize off the top, return to the mosaic off the bottom
 - Cycle the focused window's width/height through 5% presets with `Super+W/A/S/D`, stopping at the smallest and largest preset
 - Fullscreen and maximized windows stay on their current workspace instead of being isolated to a dedicated one; in the Overview they are kept behind the other Mosaic thumbnails
 - Windows grow back toward their preferred size when neighbours close or miniaturize
-- Quick Settings toggles for mosaic per workspace and globally, with a top bar indicator
+- Quick Settings toggles for mosaic per workspace and globally, with a top bar indicator; the global switch is remembered across logins
+- Preferences window for the window gap, gaps around maximized windows, the global switch, debug logging, and every keyboard shortcut
 - Miniatures keep their scale and position across the Overview
 
 ## Known limitations
 
 - **Touch drag does not tile.** Mutter does not expose the drag position to extensions, so the extension cannot tell where your finger is. It detects touch drags and skips edge tiling rather than guessing wrong. Fixing it properly needs a small addition to Mutter.
 - **Multi-monitor needs a specific setting.** It requires *Workspaces on all displays* (Settings → Multitasking). *Workspaces on primary display only* is not supported yet ([#30](https://github.com/CleoMenezesJr/MosaicWM/issues/30)).
-- **No preferences UI.** Keyboard shortcuts can only be changed with `gsettings`. Quick Settings covers the mosaic toggles and nothing else. This is deliberate for now, see below.
+- **Gaps around maximized windows shrink the usable screen area.** Mutter always stretches a maximized window across the whole work area, so the gap is made by reserving a strip along each screen edge. Every window, docks and other extensions see that smaller area, including on workspaces where Mosaic is off. Turn off *Gaps around maximized windows* to avoid it. On edges between two monitors the strip is untested.
 - Drag and drop inside the Overview has rough edges.
 - The edge tiling overflow preview is not animated.
 
@@ -81,7 +82,7 @@ If your current GNOME Shell session still shows stale behavior after install, lo
 
 ## Usage
 
-There is nothing to configure. Once enabled:
+Open the preferences with `gnome-extensions prefs mosaicwm@cleomenezesjr.github.io` or from the Extensions app. Changes apply immediately. Once enabled:
 
 - **Open windows**: They'll be automatically tiled
 - **Drag windows**: Click and drag to reorder, or to a screen edge for half/quarter tiling
@@ -89,7 +90,7 @@ There is nothing to configure. Once enabled:
 - **Grid movement**: `Super+Left`, `Super+Right`, `Super+Alt+Up`, and `Super+Alt+Down` move the focused window toward the neighboring grid slot when one exists
 - **Tiling stack**: `Super+Up` swaps a bottom quarter with the quarter above it, or maximizes; `Super+Down` swaps a top quarter with the one below it, unmaximizes, or returns a tiled window to the mosaic
 - **Keyboard resize**: `Super+D` cycles width up, `Super+A` cycles width down, `Super+W` cycles height up, and `Super+S` cycles height down through 5% presets from 5% to 100% of the usable tiling area, stopping at the smallest and largest preset (no wrap-around)
-- **Maximize/Fullscreen**: Window stays on its current workspace; in Overview it is kept behind the other Mosaic thumbnails
+- **Maximize/Fullscreen**: Window stays on its current workspace; in Overview it is kept behind the other Mosaic thumbnails. Maximized windows keep half the window gap from the screen edge (none against the top bar)
 - **Minimize**: Window is excluded from tiling
 - **Too many windows**: Extra windows shrink into small thumbnails. Click one to bring it back to focus
 
@@ -106,14 +107,12 @@ Run `setup-hooks` by hand after cloning: git hooks live outside the working tree
 
 ### Enable Debug Logging
 
-Debug logging is enabled by default for development. To enable verbose debug logs, edit `extension/logger.js` and set:
+Debug logging is off by default. Turn on *Debug logging* in the preferences, or run:
 
-```javascript
-const DEBUG = true;
+```bash
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/mosaicwm@cleomenezesjr.github.io/schemas \
+  set org.gnome.shell.extensions.mosaic-wm debug-logging true
 ```
-
-> [!TIP]
-> For production/installation, set `DEBUG = false` to reduce CPU usage.
 
 ### Debugging
 

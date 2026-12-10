@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Shared constants for the extension
 
-export const WINDOW_SPACING = 8;
+// Set from the window-gap setting. A live binding, so importers always read the current value.
+// Kept even because edge tiles and the reserved screen edge use half of it.
+export let WINDOW_SPACING = 8;
+
+export function setWindowSpacing(px) {
+    WINDOW_SPACING = Math.max(0, Math.ceil(px / 2) * 2);
+}
 
 // Limit on unique drag candidates retained after de-duplication, keeping the live nearest search
 // cheap. A safeguard retaining the current layout, so no reachable one is lost.

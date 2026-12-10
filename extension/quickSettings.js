@@ -33,7 +33,8 @@ const MosaicMenuToggle = GObject.registerClass(
             this._extension = extension;
             this._workspaceItems = [];
 
-            this.checked = true;
+            this.checked = !extension._mosaicDisabledByDefault;
+            this.gicon = _getIcon(extension, this.checked ? 'mosaic-on-symbolic' : 'mosaic-off-symbolic');
 
             this.connect('clicked', () => {
                 this._onGlobalToggle();
@@ -61,30 +62,17 @@ const MosaicMenuToggle = GObject.registerClass(
             }
         }
 
+        // The extension applies the switch, stores it, and calls syncGlobalToggle back, the same
+        // path a change from the preferences window takes.
         _onGlobalToggle() {
-            const enabled = this.checked;
-            Logger.log(`Quick Settings: Global toggle ${enabled ? 'ON' : 'OFF'}`);
+            Logger.log(`Quick Settings: Global toggle ${this.checked ? 'ON' : 'OFF'}`);
+            this._extension.setMosaicEnabledGlobally(this.checked);
+        }
 
+        syncGlobalToggle(enabled) {
+            this.checked = enabled;
             this.gicon = _getIcon(this._extension, enabled ? 'mosaic-on-symbolic' : 'mosaic-off-symbolic');
-
-            // Applies in advance to workspaces not yet created. Per-workspace exceptions are
-            // dropped because a global click outranks any individual choice.
-            this._extension._mosaicDisabledByDefault = !enabled;
-            this._eachWorkspace(workspace => this._extension._disabledWorkspaceStates.delete(workspace));
-
-            if (enabled) {
-                this._eachWorkspace((workspace, i) => {
-                    Logger.log(`Quick Settings: Re-tiling workspace ${i + 1} (global toggle)`);
-                    const nMonitors = global.display.get_n_monitors();
-                    for (let j = 0; j < nMonitors; j++)
-                        this._extension.tilingManager.enforceWorkspaceFit(workspace, j);
-                });
-            } else {
-                this._eachWorkspace(workspace => this._extension.disableWorkspaceMosaic(workspace));
-            }
-
             this._rebuildWorkspaceList();
-            this._extension._updateIndicatorIcon();
         }
 
         _rebuildWorkspaceList() {
@@ -214,6 +202,10 @@ export const MosaicIndicator = GObject.registerClass(
             });
 
             this._updateIcon();
+        }
+
+        syncGlobalToggle(enabled) {
+            this._toggle.syncGlobalToggle(enabled);
         }
 
         _updateIcon() {
